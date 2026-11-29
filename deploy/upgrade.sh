@@ -18,7 +18,9 @@
 #      (the owner's confirmation); the database is never restored automatically
 #   5. pull the images of <sha> (app, migrate, and cloudflared:latest so every
 #      release updates the tunnel connector); the stack's files are not touched yet
-#   6. backup.sh, snapshot of the current files, install the new ones, up --wait
+#   6. backup.sh, snapshot of the current files, install the new ones, up --wait;
+#      alloy is recreated when observability/config.alloy changed (single-file
+#      bind mount, see apply_stack)
 #   7. health: /readyz on the loopback port
 #   8. failure after step 6: without migrations, restore the snapshot and start the
 #      old version again (exit 7); with migrations, stop and report (exit 6, §5.2)
@@ -149,6 +151,20 @@ if ! AKKIABOT_TAG="$NEW" "${compose[@]}" --project-directory . -f "$WORK/compose
     exit 4
 fi
 
+# Start the stack from the files in place. Alloy reads its configuration through
+# a single-file bind mount, and the mount stays on the inode that existed when
+# the container was created: `install` / `cp` write a new file, so a running
+# alloy keeps the old configuration and `up` sees no reason to recreate it (the
+# compose service did not change). Recreate it explicitly when the file changed,
+# and only then. app.env needs no such step: compose compares env_file contents.
+apply_stack() {
+    "${compose[@]}" up -d --wait || return 1
+    if [[ "$1" == 1 ]]; then
+        echo "upgrade: observability/config.alloy changed; recreating alloy"
+        "${compose[@]}" up -d --wait --no-deps --force-recreate alloy || return 1
+    fi
+}
+
 # 6. Backup, snapshot, apply.
 if ! out="$(./backup.sh)"; then
     echo "upgrade: backup failed; nothing was changed" >&2
@@ -164,6 +180,8 @@ cp -p compose.yaml .env app.env backup.sh "$SNAP/"
 [[ -f restore.sh ]] && cp -p restore.sh "$SNAP/"
 [[ -f observability/config.alloy ]] && cp -p observability/config.alloy "$SNAP/observability/"
 
+ALLOY_CHANGED=0
+cmp -s "$WORK/observability/config.alloy" observability/config.alloy 2>/dev/null || ALLOY_CHANGED=1
 install -m 644 "$WORK/compose.yaml" compose.yaml
 mkdir -p observability && install -m 644 "$WORK/observability/config.alloy" observability/config.alloy
 install -m 755 "$WORK/backup.sh" backup.sh
@@ -172,7 +190,7 @@ install -m 755 "$WORK/restore.sh" restore.sh
 sed -i "s/^AKKIABOT_TAG=.*/AKKIABOT_TAG=$NEW/" .env
 
 # 7. Start and check.
-if "${compose[@]}" up -d --wait && healthy; then
+if apply_stack "$ALLOY_CHANGED" && healthy; then
     echo "upgrade: $OLD -> $NEW done; backup $BACKUP_FILE"
     record "ok"
     exit 0
@@ -189,7 +207,8 @@ fi
 cp -p "$SNAP"/compose.yaml "$SNAP"/.env "$SNAP"/app.env "$SNAP"/backup.sh .
 [[ -f "$SNAP/restore.sh" ]] && cp -p "$SNAP/restore.sh" .
 [[ -f "$SNAP/observability/config.alloy" ]] && cp -p "$SNAP/observability/config.alloy" observability/
-if "${compose[@]}" up -d --wait && healthy; then
+# Restoring the snapshot writes config.alloy again, so alloy follows it back.
+if apply_stack "$ALLOY_CHANGED" && healthy; then
     echo "upgrade: rolled back to $OLD (no migrations involved)" >&2
     record "failed-rolled-back"
     exit 7
