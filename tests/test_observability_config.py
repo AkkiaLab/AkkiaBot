@@ -797,12 +797,41 @@ def test_refused_policy_tree_writes_nothing(capsys: pytest.CaptureFixture[str]) 
 # ------------------------------------------------- read-only route check
 
 
-class RoutesGrafana(FakeGrafana):
-    """A stack after `notifications`: merged policy tree and live rules."""
+def _live_rules(drop: set[str]) -> list[dict[str, Any]]:
+    """What `sync` leaves in Grafana, plus an extra webhook-only rule."""
+    rules = [
+        *grafana_sync.load_rule_group()["rules"],
+        *grafana_sync.env_missing_rules(grafana_sync.load_env_missing(), ["staging", "production"]),
+        {
+            "uid": "akkiabot-dispatch-heartbeat",
+            "title": "heartbeat",
+            "labels": {
+                "akkiabot_rule": "akkiabot-dispatch-heartbeat",
+                "severity": "info",
+                "dispatch_only": "true",
+            },
+        },
+    ]
+    live = [
+        {
+            "uid": r["uid"],
+            "title": r["title"],
+            "folderUID": "akkiabot",
+            "labels": {"akkiabot_rule": r["uid"], **(r.get("labels") or {})},
+        }
+        for r in rules
+        if r["uid"] not in drop
+    ]
+    return [*live, {"uid": "x", "title": "x", "folderUID": "other", "labels": {}}]
 
-    def __init__(self, tree: dict[str, Any]) -> None:
+
+class RoutesGrafana(FakeGrafana):
+    """A stack after `sync` and `notifications`: policy tree and live rules."""
+
+    def __init__(self, tree: dict[str, Any], drop: set[str] | None = None) -> None:
         super().__init__()
         self.tree = tree
+        self.drop = drop or set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path, None))
@@ -810,22 +839,7 @@ class RoutesGrafana(FakeGrafana):
             case "GET", "/api/v1/provisioning/policies":
                 return httpx.Response(200, json=self.tree)
             case "GET", "/api/v1/provisioning/alert-rules":
-                rules = [
-                    {
-                        "uid": uid,
-                        "title": uid,
-                        "folderUID": "akkiabot",
-                        "labels": {"akkiabot_rule": uid, "severity": severity, **extra},
-                    }
-                    for uid, severity, extra in (
-                        ("akkiabot-readyz-failing", "critical", {}),
-                        ("akkiabot-env-missing-production", "critical", {}),
-                        ("akkiabot-env-missing-staging", "critical", {}),
-                        ("akkiabot-dispatch-heartbeat", "info", {"dispatch_only": "true"}),
-                    )
-                ]
-                rules.append({"uid": "x", "title": "x", "folderUID": "other", "labels": {}})
-                return httpx.Response(200, json=rules)
+                return httpx.Response(200, json=_live_rules(self.drop))
         return httpx.Response(404)
 
 
@@ -857,13 +871,41 @@ def test_routes_check_passes_after_merge(capsys: pytest.CaptureFixture[str]) -> 
     argv = ["routes", "--env", "production"]
     assert grafana_sync.main(argv, transport=httpx.MockTransport(fake)) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out == [
-        "ok   production akkiabot-dispatch-heartbeat (info): akkiabot-dispatch",
-        "ok   production akkiabot-env-missing-production (critical): "
-        "akkiabot-dispatch, akkiabot-telegram",
-        "ok   production akkiabot-readyz-failing (critical): akkiabot-dispatch, akkiabot-telegram",
-    ]
+    expected = grafana_sync.expected_rules("production")
+    assert len(out) == len(expected) + 1  # plus the live-only heartbeat rule
+    assert all(line.startswith("ok") for line in out)
+    assert (
+        "ok   production akkiabot-readyz-failing (critical): akkiabot-dispatch, akkiabot-telegram"
+        in out
+    )
+    assert "ok   production akkiabot-dispatch-heartbeat (info): akkiabot-dispatch" in out
+    assert not any("env-missing-staging" in line for line in out)
     assert all(m == "GET" for m, _, _ in fake.requests)
+
+
+@pytest.mark.usefixtures("grafana_env")
+@pytest.mark.parametrize("missing", ["akkiabot-env-missing-production", "akkiabot-readyz-failing"])
+def test_routes_check_fails_when_an_expected_rule_is_missing(
+    capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    # Only staging's "stopped reporting" rule (or no readyz rule) in Grafana:
+    # the production check must not pass silently.
+    config = grafana_sync.load_notifications()
+    fake = RoutesGrafana(grafana_sync.merge_policy_tree(EXISTING_TREE, config), drop={missing})
+    argv = ["routes", "--env", "production"]
+    assert grafana_sync.main(argv, transport=httpx.MockTransport(fake)) == 1
+    captured = capsys.readouterr()
+    assert f"MISS production {missing} (critical): Grafana 中缺少该规则" in captured.out
+    assert "contact point" in captured.err
+
+
+def test_expected_rules_cover_every_critical_rule_per_env() -> None:
+    expected = grafana_sync.expected_rules("production")
+    assert expected["akkiabot-env-missing-production"] == "critical"
+    assert "akkiabot-env-missing-staging" not in expected
+    assert {"akkiabot-readyz-failing", "akkiabot-polling-stalled"} <= {
+        uid for uid, severity in expected.items() if severity == "critical"
+    }
 
 
 @pytest.mark.usefixtures("grafana_env")

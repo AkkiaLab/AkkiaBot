@@ -182,7 +182,7 @@ op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sy
 ```
 
 - 模板指向评估生产规则的 stack（`prod-grafana`，§2）。在别的 stack 上执行成功不代表生产告警的路由已经改好。
-- `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-telegram`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS` 并以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
+- `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-telegram`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS`。覆盖以仓库为准：`alerting/akkiabot.yaml` 的规则和该环境的“环境停止上报”规则在 Grafana 中缺少任何一条时，也标 `MISS`（“Grafana 中缺少该规则”），不会因为线上规则少了而静默通过。有 `MISS` 时以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
 
 停用：删除通知策略中带 `akkiabot_sync != off` 标记的子路由，akkiabot 规则回到原来的路由。
 

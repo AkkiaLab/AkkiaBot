@@ -470,8 +470,19 @@ def route_receivers(node: dict[str, Any], labels: dict[str, str]) -> list[str]:
     return hit or [str(node.get("receiver"))]
 
 
+def expected_rules(env: str) -> dict[str, str]:
+    """uid -> severity of every rule the repository expects for ``env``."""
+    rules = [*load_rule_group()["rules"], *env_missing_rules(load_env_missing(), [env])]
+    return {str(r["uid"]): str((r.get("labels") or {}).get("severity", "-")) for r in rules}
+
+
 def check_routes(grafana: Grafana, envs: Sequence[str]) -> tuple[list[str], bool]:
-    """Route every live akkiabot rule, as each environment would fire it."""
+    """Route every live akkiabot rule, as each environment would fire it.
+
+    Coverage comes from the repository: a rule expected for an environment but
+    missing in Grafana is reported (and fails the check) instead of being
+    silently skipped.
+    """
     config = load_notifications()
     dispatch = config["contact_point"]["uid"]
     telegram = config["alert_contact_point"]["uid"]
@@ -485,7 +496,12 @@ def check_routes(grafana: Grafana, envs: Sequence[str]) -> tuple[list[str], bool
     if not rules:
         raise SyncError(f"文件夹 {FOLDER_UID} 中没有 akkiabot 告警规则，请先执行 sync")
     lines, ok = [], True
+    live = {str(r["uid"]) for r in rules}
     for env in envs:
+        for uid, severity in sorted(expected_rules(env).items()):
+            if uid not in live:
+                ok = False
+                lines.append(f"MISS {env} {uid} ({severity}): Grafana 中缺少该规则")
         for rule in sorted(rules, key=lambda r: str(r["uid"])):
             uid = str(rule["uid"])
             # "Environment stopped reporting" rules are per environment.
