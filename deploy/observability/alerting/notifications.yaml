@@ -1,9 +1,10 @@
 # Alert notifications, applied by `scripts/grafana_sync.py notifications`
 # (docs/observability.md §5.1): a signed webhook for Multica dispatch and a
-# Telegram chat as the independent human channel. Nothing is changed when
-# neither is configured.
+# Gotify application as the independent human channel (Gotify forwards every
+# message to the alert Telegram chat). Nothing is changed when neither is
+# configured.
 #
-# - Webhook URL, HMAC secret, Telegram bot token and chat id are not here:
+# - Webhook URL, HMAC secret, Gotify URL and application token are not here:
 #   they come from the environment (see grafana-notify.env.tpl).
 # - Only routes carrying the marker matcher `akkiabot_sync != off` are owned
 #   by this file and replaced on every run. Every other route, their order,
@@ -13,7 +14,7 @@
 #   alert without changing how the other routes match.
 # - Alertmanager semantics: once a child route matches, the parent's receiver
 #   is no longer used. `alert_route` takes over exactly the akkiabot alerts
-#   that used to fall through to the root and sends them to Telegram instead:
+#   that used to fall through to the root and sends them to Gotify instead:
 #   it goes last (after routes that stop matching) and excludes alerts
 #   matched by other `continue` routes. Rules labelled `dispatch_only: "true"`
 #   or `drill: "true"` (meant only for the webhook receiver) skip it.
@@ -42,18 +43,28 @@ dispatch_route:
   repeat_interval: 24h
   continue: true
 alert_contact_point:
-  uid: akkiabot-telegram
-  name: akkiabot-telegram
-  type: telegram
+  uid: akkiabot-gotify
+  name: akkiabot-gotify
+  type: webhook
   disableResolveMessage: false
   settings:
-    # Plain text: the default template carries label values and URLs that
-    # HTML/Markdown parsing could reject.
-    parse_mode: None
-    disable_web_page_preview: true
+    # The URL becomes <Gotify URL>/message. Gotify reads the top-level
+    # `title` and `message` of Grafana's webhook payload and ignores the
+    # other fields. The application token goes into `Authorization: Bearer`,
+    # never into the URL.
+    httpMethod: POST
+    authorization_scheme: Bearer
+    # Length-capped texts from message_template, so a Telegram forwarder
+    # sends each notification as a single message (see the template file).
+    title: '{{ template "akkiabot.gotify.title" . }}'
+    message: '{{ template "akkiabot.gotify.message" . }}'
+# Grafana notification template uploaded before the contact points.
+message_template:
+  name: akkiabot-gotify
+  file: gotify-message.tmpl
 alert_route:
   # Takes over the akkiabot alerts that used to reach the root email receiver.
-  receiver: akkiabot-telegram
+  receiver: akkiabot-gotify
   object_matchers:
     - [akkiabot_rule, "=~", "akkiabot-.+"]
     - [dispatch_only, "!=", "true"]

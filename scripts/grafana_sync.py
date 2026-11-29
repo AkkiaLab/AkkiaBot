@@ -7,13 +7,16 @@ makes a Grafana Cloud stack match it:
   push endpoints Alloy needs (URLs and instance ids, no secrets);
 * ``sync`` — create the ``AkkiaBot`` folder, upload every dashboard
   (overwriting) and replace the ``akkiabot`` alert rule group;
-* ``notifications`` — create or update the signed webhook and Telegram
+* ``notifications`` — create or update the signed webhook and Gotify
   contact points and merge their routes into the notification policy tree
   (``alerting/notifications.yaml``, docs/observability.md §5.1). Skipped when
   neither is configured.
+* ``message-check`` — read-only check: render long synthetic alerts with
+  ``alerting/gotify-message.tmpl`` on the Grafana instance and verify the
+  forwarded Telegram text stays within one chunk (docs/observability.md §5.1);
 * ``routes`` — read-only check: walk the live notification policy tree for
   every akkiabot rule in each expected environment and verify it reaches the
-  webhook and the Telegram contact point (docs/observability.md §5.1).
+  webhook and the Gotify contact point (docs/observability.md §5.1).
 
 Credentials come from the environment, never from arguments::
 
@@ -29,8 +32,8 @@ Local grafana/otel-lgtm needs no token: ``GRAFANA_URL=http://127.0.0.1:3000``.
 
 ``notifications`` reads the webhook endpoint and its HMAC secret from
 ``GRAFANA_DISPATCH_WEBHOOK_URL`` / ``GRAFANA_DISPATCH_HMAC_SECRET`` and the
-Telegram alert bot from ``GRAFANA_ALERT_TELEGRAM_BOT_TOKEN`` /
-``GRAFANA_ALERT_TELEGRAM_CHAT_ID`` (see ``grafana-notify.env.tpl``); with none
+Gotify application from ``GRAFANA_ALERT_GOTIFY_URL`` /
+``GRAFANA_ALERT_GOTIFY_TOKEN`` (see ``grafana-notify.env.tpl``); with none
 of them set it changes nothing, with only some of them it refuses to write.
 """
 
@@ -46,6 +49,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import yaml
@@ -281,6 +285,26 @@ class Grafana:
             self.client.get("/api/v1/provisioning/alert-rules"), "读取告警规则"
         ).json()
 
+    def put_template(self, name: str, template: str) -> None:
+        self._check(
+            self.client.put(
+                f"/api/v1/provisioning/templates/{name}", json={"name": name, "template": template}
+            ),
+            f"上传通知模板 {name}",
+        )
+
+    def test_template(
+        self, name: str, template: str, alerts: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        # Renders only; nothing is stored on the instance.
+        return self._check(
+            self.client.post(
+                "/api/alertmanager/grafana/config/api/v1/templates/test",
+                json={"name": name, "template": template, "alerts": alerts},
+            ),
+            f"试渲染通知模板 {name}",
+        ).json()
+
     def contact_points(self) -> list[dict[str, Any]]:
         return self._check(
             self.client.get("/api/v1/provisioning/contact-points"), "读取 contact point"
@@ -293,7 +317,7 @@ class Grafana:
             )
         else:
             response = self.client.post("/api/v1/provisioning/contact-points", json=contact_point)
-        # The request carries the webhook URL, HMAC secret or bot token, and an error body
+        # The request carries the webhook URL, HMAC secret or Gotify token, and an error body
         # may echo request fields: report the operation and status only.
         if response.is_error:
             raise SyncError(
@@ -320,6 +344,162 @@ class Grafana:
 
 def load_notifications(path: Path = NOTIFICATIONS) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def load_message_template(config: dict[str, Any]) -> tuple[str, str]:
+    spec = config["message_template"]
+    return str(spec["name"]), (NOTIFICATIONS.parent / spec["file"]).read_text(encoding="utf-8")
+
+
+#: Limits in alerting/gotify-message.tmpl (characters = Go runes) and the
+#: forwarder's view: gotify2telegram sends "<date>\n<title>\n\n<message>" in
+#: 4090-byte chunks; Telegram accepts at most 4096 characters per message.
+GOTIFY_TITLE_CHARS = 91
+GOTIFY_MESSAGE_CHARS = 886
+GOTIFY_CHUNK_BYTES = 4090
+TELEGRAM_MAX_CHARS = 4096
+# Longest Gotify date: RFC 3339 with nanoseconds and a numeric zone.
+_GOTIFY_DATE = "2006-01-02T15:04:05.999999999+08:00"
+
+
+def forwarded_text(title: str, message: str) -> str:
+    """The text a Gotify Telegram forwarder posts for one message."""
+    return f"{_GOTIFY_DATE}\n{title}\n\n{message}"
+
+
+#: Truncation markers in alerting/gotify-message.tmpl.
+GOTIFY_SUMMARY_CHARS = 200
+GOTIFY_CUT = "…"
+GOTIFY_BODY_CUT = "…（已截断）"
+
+
+@dataclass(frozen=True, slots=True)
+class MessageCase:
+    """Synthetic alerts plus which truncation stage each must trigger.
+
+    ``None`` means "either way"; the delivery test in docs/observability.md
+    §5.1 sends the single-alert cases, so both stages are seen end to end.
+    """
+
+    alerts: list[dict[str, Any]]
+    title_cut: bool | None
+    summary_cut: bool
+    body_cut: bool
+
+
+def _alert(
+    i: int, *, summary: str, name: str = "akkiabot-fictional", url: str = "", status: str = "firing"
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "labels": {
+            "alertname": name,
+            "akkiabot_rule": f"akkiabot-fictional-{i}",
+            "env": "production",
+            "severity": "critical",
+        },
+        "annotations": {"summary": summary},
+        "startsAt": "2026-01-01T00:00:00Z",
+        "generatorURL": url or "https://grafana.example.invalid/alerting/grafana/fictional/view",
+    }
+
+
+def message_cases() -> dict[str, MessageCase]:
+    """Fictional alerts that drive each truncation stage separately."""
+    long_url = "https://grafana.example.invalid/alerting/grafana/fictional/view?" + "q" * 400
+    return {
+        # Delivery test 1: only the summary is cut (ends with a bare "…").
+        "single alert, long summary": MessageCase(
+            [_alert(0, summary="长" * 1000)], title_cut=None, summary_cut=True, body_cut=False
+        ),
+        # Delivery test 2: the body is cut (ends with "…（已截断）"), title too.
+        "single alert, long alertname": MessageCase(
+            [_alert(0, summary="fictional summary", name="长" * 1000)],
+            title_cut=True,
+            summary_cut=False,
+            body_cut=True,
+        ),
+        "50 alerts, 4-byte characters": MessageCase(
+            [
+                _alert(
+                    i,
+                    summary="\U0001f525" * 1000,
+                    name="\U0001f525" * 50,
+                    url=long_url,
+                    status="firing" if i % 2 else "resolved",
+                )
+                for i in range(50)
+            ],
+            title_cut=None,
+            summary_cut=True,
+            body_cut=True,
+        ),
+        "short alert": MessageCase(
+            [_alert(0, summary="fictional summary")],
+            title_cut=None,
+            summary_cut=False,
+            body_cut=False,
+        ),
+    }
+
+
+def check_message(case: MessageCase, title: str, message: str) -> list[str]:
+    """Problems with one rendered title/message, empty when it is as expected."""
+    problems = []
+    text = forwarded_text(title, message)
+    if not 0 < len(title) <= GOTIFY_TITLE_CHARS:
+        problems.append(f"title {len(title)} chars")
+    if not 0 < len(message) <= GOTIFY_MESSAGE_CHARS:
+        problems.append(f"message {len(message)} chars")
+    if len(text.encode("utf-8")) > GOTIFY_CHUNK_BYTES:
+        problems.append("more than one forwarded chunk")
+    if len(text.encode("utf-16-le")) // 2 > TELEGRAM_MAX_CHARS:
+        problems.append("over the Telegram limit")
+    title_cut = len(title) == GOTIFY_TITLE_CHARS and title.endswith(GOTIFY_CUT)
+    if case.title_cut is not None and title_cut != case.title_cut:
+        problems.append(f"title cut: {title_cut}")
+    body_cut = message.endswith(GOTIFY_BODY_CUT)
+    if body_cut != case.body_cut:
+        problems.append(f"body cut marker: {body_cut}")
+    if body_cut and len(message) != GOTIFY_MESSAGE_CHARS:
+        problems.append(f"cut body {len(message)} chars")
+    if GOTIFY_BODY_CUT in message[: -len(GOTIFY_BODY_CUT)]:
+        problems.append("body cut marker inside the message")
+    summary = case.alerts[0]["annotations"]["summary"]
+    summary_cut = summary[:GOTIFY_SUMMARY_CHARS] + GOTIFY_CUT + "\n" in message
+    if summary_cut != case.summary_cut:
+        problems.append(f"summary cut: {summary_cut}")
+    return problems
+
+
+def message_check(grafana: Grafana) -> tuple[list[str], bool]:
+    name, template = load_message_template(load_notifications())
+    lines, ok = [], True
+    for label, case in message_cases().items():
+        result = grafana.test_template(name, template, case.alerts)
+        if result.get("errors"):
+            raise SyncError(f"模板渲染失败（{label}）：{result['errors']}")
+        texts = {r.get("name"): str(r.get("text", "")) for r in result.get("results") or []}
+        title = texts.get("akkiabot.gotify.title", "")
+        message = texts.get("akkiabot.gotify.message", "")
+        problems = check_message(case, title, message)
+        ok &= not problems
+        size = len(forwarded_text(title, message).encode("utf-8"))
+        stages = [
+            stage
+            for stage, cut in (
+                ("title", title.endswith(GOTIFY_CUT)),
+                ("summary", case.summary_cut and not problems),
+                ("body", message.endswith(GOTIFY_BODY_CUT)),
+            )
+            if cut
+        ]
+        lines.append(
+            f"{'ok  ' if not problems else 'FAIL'} {label}: title {len(title)} chars, message "
+            f"{len(message)} chars, forwarded {size} bytes, cut: {', '.join(stages) or 'none'}"
+            + (f" ({'; '.join(problems)})" if problems else "")
+        )
+    return lines, ok
 
 
 NEGATED_OP = {"=": "!=", "!=": "=", "=~": "!~", "!~": "=~"}
@@ -350,7 +530,7 @@ def _not_matched_by(route: dict[str, Any]) -> list[list[list[str]]]:
 
 
 def merge_policy_tree(tree: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch route first, other routes untouched, Telegram fallback last.
+    """Dispatch route first, other routes untouched, Gotify fallback last.
 
     The fallback routes take over exactly the akkiabot alerts that used to
     reach the root receiver: they come after every other route (so a matching
@@ -380,43 +560,58 @@ def merge_policy_tree(tree: dict[str, Any], config: dict[str, Any]) -> dict[str,
 NOTIFY_ENV = (
     "GRAFANA_DISPATCH_WEBHOOK_URL",
     "GRAFANA_DISPATCH_HMAC_SECRET",
-    "GRAFANA_ALERT_TELEGRAM_BOT_TOKEN",
-    "GRAFANA_ALERT_TELEGRAM_CHAT_ID",
+    "GRAFANA_ALERT_GOTIFY_URL",
+    "GRAFANA_ALERT_GOTIFY_TOKEN",
 )
-# Telegram chat ids are integers (groups and channels are negative).
-_CHAT_ID = re.compile(r"-?[0-9]+")
+
+
+def gotify_message_url(base: str) -> str:
+    """``<Gotify URL>/message``; the token must not travel in the URL."""
+    parts = urlsplit(base)
+    if parts.scheme != "https" or not parts.hostname:
+        raise SyncError("GRAFANA_ALERT_GOTIFY_URL 必须是 https 地址")
+    if parts.query or parts.fragment or parts.username or parts.password:
+        # `?token=` would put the application token into the URL (and logs).
+        raise SyncError(
+            "GRAFANA_ALERT_GOTIFY_URL 不能带查询串、片段或用户信息，token 只走 Authorization 头"
+        )
+    path = parts.path.rstrip("/")
+    if not path.endswith("/message"):
+        path = f"{path}/message"
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def notifications(
-    grafana: Grafana, *, url: str, secret: str, bot_token: str, chat_id: str
+    grafana: Grafana, *, url: str, secret: str, gotify_url: str, gotify_token: str
 ) -> list[str]:
-    # Both receivers or none: writing the routes without the Telegram contact
+    # Both receivers or none: writing the routes without the Gotify contact
     # point would leave the fallback routes pointing at nothing.
     missing = [
         name
-        for name, value in zip(NOTIFY_ENV, (url, secret, bot_token, chat_id), strict=True)
+        for name, value in zip(NOTIFY_ENV, (url, secret, gotify_url, gotify_token), strict=True)
         if not value
     ]
     if missing:
         raise SyncError(f"缺少环境变量 {', '.join(missing)}")
     if not url.startswith("https://"):
         raise SyncError("GRAFANA_DISPATCH_WEBHOOK_URL 必须是 https 地址")
-    if not _CHAT_ID.fullmatch(chat_id):
-        raise SyncError("GRAFANA_ALERT_TELEGRAM_CHAT_ID 必须是整数")
     config = load_notifications()
     dispatch = copy.deepcopy(config["contact_point"])
     dispatch["settings"]["url"] = url
     dispatch["settings"]["hmacConfig"]["secret"] = secret
-    telegram = copy.deepcopy(config["alert_contact_point"])
-    telegram["settings"]["bottoken"] = bot_token
-    telegram["settings"]["chatid"] = chat_id
+    gotify = copy.deepcopy(config["alert_contact_point"])
+    gotify["settings"]["url"] = gotify_message_url(gotify_url)
+    gotify["settings"]["authorization_credentials"] = gotify_token
     # Read and validate everything before the first write, so a refused
     # policy tree leaves Grafana untouched.
     tree = merge_policy_tree(grafana.policies(), config)
     existing = {c.get("uid") for c in grafana.contact_points()}
-    lines = []
+    template_name, template = load_message_template(config)
+    # The contact point's title/message reference this template.
+    grafana.put_template(template_name, template)
+    lines = [f"notification template {template_name}: uploaded"]
     # Contact points first: the policy tree may only reference existing ones.
-    for contact_point in (dispatch, telegram):
+    for contact_point in (dispatch, gotify):
         exists = contact_point["uid"] in existing
         grafana.put_contact_point(contact_point, exists=exists)
         lines.append(f"contact point {contact_point['uid']}: {'updated' if exists else 'created'}")
@@ -424,7 +619,7 @@ def notifications(
     marker = list(config["marker"])
     owned = sum(_owned_route(r, marker) for r in tree["routes"])
     lines.append(
-        f"notification policy: webhook route first, {owned - 1} {telegram['uid']} fallback "
+        f"notification policy: webhook route first, {owned - 1} {gotify['uid']} fallback "
         f"route(s) last, {len(tree['routes']) - owned} other routes and root receiver "
         f"{tree['receiver']} kept"
     )
@@ -485,7 +680,7 @@ def check_routes(grafana: Grafana, envs: Sequence[str]) -> tuple[list[str], bool
     """
     config = load_notifications()
     dispatch = config["contact_point"]["uid"]
-    telegram = config["alert_contact_point"]["uid"]
+    fallback = config["alert_contact_point"]["uid"]
     tree = grafana.policies()
     rules = [
         r
@@ -515,7 +710,7 @@ def check_routes(grafana: Grafana, envs: Sequence[str]) -> tuple[list[str], bool
             }
             got = route_receivers(tree, labels)
             webhook_only = labels.get("dispatch_only") == "true" or labels.get("drill") == "true"
-            want = [dispatch] if webhook_only else [dispatch, telegram]
+            want = [dispatch] if webhook_only else [dispatch, fallback]
             good = all(r in got for r in want)
             ok &= good
             severity = labels.get("severity", "-")
@@ -597,7 +792,11 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
     )
     sub.add_parser(
         "notifications",
-        help="写入签名 webhook 与 Telegram contact point 并合并通知策略路由（均未配置时跳过）",
+        help="写入签名 webhook 与 Gotify contact point 并合并通知策略路由（均未配置时跳过）",
+    )
+    sub.add_parser(
+        "message-check",
+        help="只读：在 Grafana 上用合成长告警试渲染 Gotify 消息模板，核对转发后的长度上限",
     )
     routes_cmd = sub.add_parser(
         "routes",
@@ -612,13 +811,20 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
     args = parser.parse_args(argv)
     notify = {name: os.environ.get(name, "").strip() for name in NOTIFY_ENV}
     if args.command == "notifications" and not any(notify.values()):
-        print("notifications: no webhook or Telegram settings, nothing changed")
+        print("notifications: no webhook or Gotify settings, nothing changed")
         return 0
     try:
         with client_from_env(transport) as client:
             grafana = Grafana(client)
             if args.command == "discover":
                 print(json.dumps(discover(grafana), ensure_ascii=False, indent=2))
+            elif args.command == "message-check":
+                lines, ok = message_check(grafana)
+                for line in lines:
+                    print(line)
+                if not ok:
+                    print("grafana_sync: 转发后的消息超出上限或截断不符合预期", file=sys.stderr)
+                    return 1
             elif args.command == "routes":
                 envs = args.envs or list(load_env_missing()["environments"])
                 lines, ok = check_routes(grafana, envs)
@@ -632,8 +838,8 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
                     grafana,
                     url=notify["GRAFANA_DISPATCH_WEBHOOK_URL"],
                     secret=notify["GRAFANA_DISPATCH_HMAC_SECRET"],
-                    bot_token=notify["GRAFANA_ALERT_TELEGRAM_BOT_TOKEN"],
-                    chat_id=notify["GRAFANA_ALERT_TELEGRAM_CHAT_ID"],
+                    gotify_url=notify["GRAFANA_ALERT_GOTIFY_URL"],
+                    gotify_token=notify["GRAFANA_ALERT_GOTIFY_TOKEN"],
                 ):
                     print(line)
             else:

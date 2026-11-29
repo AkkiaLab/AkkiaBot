@@ -1,0 +1,35 @@
+{{/*
+  Notification template for the akkiabot-gotify contact point, uploaded by
+  `scripts/grafana_sync.py notifications` (docs/observability.md §5.1).
+
+  Gotify Telegram forwarders send "<date>\n<title>\n\n<message>" and cut longer
+  text into fixed-size byte chunks (gotify2telegram: 4090 bytes), which splits
+  one notification over several Telegram messages and can break a multi-byte
+  character at the cut. Telegram itself rejects texts over 4096 characters.
+  So both parts are capped by characters (Go regexp `.` is one rune):
+  title <= 91, message <= 886 (880 + the truncation marker). Even with 4-byte
+  runes that is (91 + 886) * 4 + date and separators < 4090 bytes, i.e. one
+  chunk and one Telegram message. `grafana_sync.py message-check` renders long
+  synthetic alerts with this file on the Grafana instance and checks the bound.
+  Keep the limits in sync with GOTIFY_* in scripts/grafana_sync.py.
+*/}}
+{{ define "akkiabot.gotify.title" -}}
+{{ reReplaceAll "(?s)^(.{90}).{2,}$" "${1}…" (tmpl.Exec "default.title" .) }}
+{{- end }}
+
+{{ define "akkiabot.gotify.alert" -}}
+[{{ if eq .Status "firing" }}触发{{ else }}恢复{{ end }}] {{ .Labels.alertname }} env={{ .Labels.env }} severity={{ .Labels.severity }}
+{{ with .Annotations.summary }}{{ reReplaceAll "(?s)^(.{200}).{2,}$" "${1}…" . }}
+{{ end }}{{ with .GeneratorURL }}{{ . }}
+{{ end }}
+{{- end }}
+
+{{ define "akkiabot.gotify.body" -}}
+{{ len .Alerts.Firing }} 条触发，{{ len .Alerts.Resolved }} 条恢复
+{{ range .Alerts }}
+{{ tmpl.Exec "akkiabot.gotify.alert" . }}{{ end }}
+{{- end }}
+
+{{ define "akkiabot.gotify.message" -}}
+{{ reReplaceAll "(?s)^(.{880}).{7,}$" "${1}…（已截断）" (tmpl.Exec "akkiabot.gotify.body" .) }}
+{{- end }}
