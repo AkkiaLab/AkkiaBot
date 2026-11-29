@@ -30,8 +30,8 @@ flowchart LR
 | `alerting/env-missing.yaml` | “环境停止上报”规则模板和预期环境列表（`environments`），由同步脚本按环境展开，追加到同一个规则组。 |
 | `dev/dashboards.yaml` | 本地 `grafana/otel-lgtm` 的 dashboard provider。 |
 | `grafana-sync.env.tpl` | `scripts/grafana_sync.py` 的 1Password 引用（`staging-grafana`）。 |
-| `alerting/notifications.yaml` | 签名 webhook 与 Telegram 告警 contact point 及通知路由（`grafana-sync notifications`，§5.1）。 |
-| `grafana-notify.env.tpl` | `grafana-sync notifications`、`routes` 的 1Password 引用：指向评估生产规则的 stack（`prod-grafana`），另含 `grafana-webhook`、`prod-alert-telegram`。 |
+| `alerting/notifications.yaml` | 签名 webhook 与 Gotify 告警 contact point 及通知路由（`grafana-sync notifications`，§5.1）。 |
+| `grafana-notify.env.tpl` | `grafana-sync notifications`、`routes` 的 1Password 引用：指向评估生产规则的 stack（`prod-grafana`），另含 `grafana-webhook`、`prod-alert-gotify`。 |
 
 ### 1.1 日志
 
@@ -100,7 +100,7 @@ dev、staging 和生产目前写入同一个 Grafana Cloud stack（`staging-graf
 | | `grafana_sa_token` | Grafana 实例内的 service account token，角色为 Admin。`grafana_sync.py` 用它上传 dashboard 和告警。 |
 | | `prometheus_url`、`prometheus_user`、`loki_url`、`loki_user` | Alloy 的推送地址和实例 ID。不是密钥，可以用 `grafana_sync.py discover` 查出来再填入。 |
 | `prod-grafana` | 同上 | 生产。 |
-| `prod-alert-telegram` | `bot_token`、`chat_id` | 专用告警 bot 与接收会话（§5.1）。与生产 bot 分开，泄露时只需在 BotFather 撤销这个 bot。 |
+| `prod-alert-gotify` | `url`、`app_token` | 告警推送用的 Gotify（§5.1）：`url` 是 Gotify 根地址，`app_token` 是专为 AkkiaBot 建的 application 的 token。它只能往这个 application 发消息，删除该 application 即失效。 |
 
 预发布机器上，`deploy/staging/grafana.env.tpl` 会把这些值渲染进 `.env`（`docs/operations.md` §8）。
 
@@ -157,40 +157,61 @@ dashboard 名为 **AkkiaBot**，顶部变量依次是数据源、`env`、日志�
 
 为什么需要“环境停止上报”：多个环境共用一个 stack 时，只要还有任一环境在上报，`/readyz 失败` 的查询就有数据，它的 noDataState 不会生效；某个环境的 Alloy 或主机失联后，它的序列只会被当作 MissingSeries 移除，不会告警（[Grafana 官方说明](https://grafana.com/docs/grafana/latest/alerting/guides/missing-data/)）。所以要对每个预期环境单独用 `absent()` 检测。预期环境列在 `alerting/env-missing.yaml` 的 `environments` 中：`staging` 和 `production`。临时指定可以用 `just grafana-sync sync --env staging --env production`。本地 lgtm 不加载这条模板。
 
-akkiabot 告警同时发给签名 webhook（Multica 分派）和 Telegram 告警会话，见 §5.1。其他告警仍走 Grafana Cloud 的默认 notification policy 和 contact point。
+akkiabot 告警同时发给签名 webhook（Multica 分派）和 Gotify（转发到 Telegram 告警会话），见 §5.1。其他告警仍走 Grafana Cloud 的默认 notification policy 和 contact point。
 
-### 5.1 签名 webhook 与 Telegram 通知
+### 5.1 签名 webhook 与 Gotify 通知
 
-`grafana-sync notifications` 按 `alerting/notifications.yaml` 写入两个 contact point：签名 webhook（uid `akkiabot-dispatch`，交给 Multica 分派）和 Telegram（uid `akkiabot-telegram`，发到告警会话，直接调用 Telegram Bot API，不依赖 Multica 及其所在主机），并在通知策略树的根下加入自己的子路由；根和其他子路由的内容与顺序保持不变：
+`grafana-sync notifications` 按 `alerting/notifications.yaml` 写入两个 contact point：签名 webhook（uid `akkiabot-dispatch`，交给 Multica 分派）和 Gotify（uid `akkiabot-gotify`，推送到 Gotify 上专为 AkkiaBot 建的 application，再由 Gotify 的 Telegram 转发插件发到告警会话），并在通知策略树的根下加入自己的子路由；根和其他子路由的内容与顺序保持不变：
 
 | 位置 | 匹配 | receiver | 说明 |
 | --- | --- | --- | --- |
 | 最前 | `akkiabot_rule =~ akkiabot-.+` | webhook | 每个告警实例单独通知（`group_by: [...]`），`repeat_interval: 24h`，`continue: true` |
-| 最后 | 同上，且 `dispatch_only != true`、`drill != true`，并排除其他 `continue` 子路由已匹配的告警 | Telegram | 继承根的分组和间隔 |
+| 最后 | 同上，且 `dispatch_only != true`、`drill != true`，并排除其他 `continue` 子路由已匹配的告警 | Gotify | 继承根的分组和间隔 |
+
+部署前提：
+
+- 一个 Grafana Cloud 能通过 https 访问的 Gotify 实例，装有把消息转发到 Telegram 告警会话的插件（例如 [gotify2telegram](https://github.com/anhbh310/gotify2telegram)，它转发该 Gotify 用户下所有 application 的消息）。
+- Gotify 及其转发链路不要和 Multica 分派链路部署在同一台主机上，否则那台主机维护或故障时两路通知会一起中断。
+- 在 Gotify 上为 AkkiaBot 单独建一个 application，不要复用其他 application 的 token。
 
 - 两条（或多条）路由都带标记匹配 `akkiabot_sync != off`，工具只替换带这个标记的路由，部署者自己的路由（包括按 `akkiabot_rule` 匹配的值班路由）不动。给告警加标签 `akkiabot_sync: "off"` 可让它不进入这些路由。
-- 兜底路由为什么这样排：Alertmanager 中只要有子路由匹配，父路由的 receiver 就不再使用。webhook 路由带 `continue`，不影响其他子路由的匹配，但会让原来落到根的告警不再到达根。Telegram 兜底路由只接管这部分告警（原来发给根的默认邮件，邮件不再承担 akkiabot 告警）：它排在其他子路由之后，被不带 `continue` 的子路由匹配的告警到不了它；被带 `continue` 的子路由匹配的告警原本也不会到根，所以按这些子路由的匹配条件取反后排除（取反拆成互不重叠的几条路由，一个告警最多匹配一条）。只给 webhook 接收方用的规则（标签 `dispatch_only: "true"` 或 `drill: "true"`）不发 Telegram。带 `continue` 的子路由若使用旧式 `matchers` 写法，命令会报错退出，不做修改。
+- 兜底路由为什么这样排：Alertmanager 中只要有子路由匹配，父路由的 receiver 就不再使用。webhook 路由带 `continue`，不影响其他子路由的匹配，但会让原来落到根的告警不再到达根。Gotify 兜底路由只接管这部分告警（原来发给根的默认邮件，邮件不再承担 akkiabot 告警）：它排在其他子路由之后，被不带 `continue` 的子路由匹配的告警到不了它；被带 `continue` 的子路由匹配的告警原本也不会到根，所以按这些子路由的匹配条件取反后排除（取反拆成互不重叠的几条路由，一个告警最多匹配一条）。只给 webhook 接收方用的规则（标签 `dispatch_only: "true"` 或 `drill: "true"`）不发 Gotify。带 `continue` 的子路由若使用旧式 `matchers` 写法，命令会报错退出，不做修改。
 - 签名：webhook 使用 Grafana 的 `hmacConfig`，签名头 `X-Grafana-Alerting-Signature` = HMAC-SHA256(`<X-Grafana-Alerting-Timestamp>:<原始 body>`)。接收方应校验签名和时间戳，并按 `fingerprint`、`startsAt`、`status` 对重发去重；载荷中的 `values`、`annotations` 带真实取值，接收方不应原样外传。
-- Telegram：消息用 Grafana 默认模板、纯文本（`parse_mode: None`，避免标签值被 HTML/Markdown 解析拒收），关闭链接预览。bot token 和 chat id 来自 `prod-alert-telegram`；chat id 必须是整数（群组为负数）。
-- 配置要求：webhook（`GRAFANA_DISPATCH_WEBHOOK_URL`、`GRAFANA_DISPATCH_HMAC_SECRET`）和 Telegram（`GRAFANA_ALERT_TELEGRAM_BOT_TOKEN`、`GRAFANA_ALERT_TELEGRAM_CHAT_ID`）四个变量都未设置时命令什么也不改，也不需要 Grafana 地址和 token；只设置了一部分时报错退出，不写入任何内容，避免路由指向不存在的 contact point。地址必须是 https；写入出错时只报告操作和 HTTP 状态，不回显请求内容。
+- Gotify：普通 webhook contact point，地址为 `<url>/message`，`app_token` 放在 `Authorization: Bearer` 头里，不进 URL（`url` 带查询串、片段或用户信息时命令报错退出）。Gotify 读取 webhook 载荷顶层的 `title` 和 `message`，忽略其他字段。
+- 消息长度：`title` 和 `message` 由通知模板 `alerting/gotify-message.tmpl` 生成，`notifications` 会先把它上传为 Grafana 通知模板 `akkiabot-gotify`。gotify2telegram 把 `<日期>\n<title>\n\n<message>` 按 4090 字节切块发送，长通知会被拆成多条 Telegram 消息，切点还可能落在多字节字符中间；Telegram 单条消息最多 4096 字符。模板按字符截断：每个告警的摘要最多 201 个字符，标题最多 91 个，正文最多 886 个，超出部分以“…（已截断）”结尾，完整内容看 Multica 分派或 Grafana。即使全是 4 字节字符，转发文本也不超过一块。告警数量不设上限，标题中的计数始终完整。
+- 截断分级：摘要超过 200 个字符时截到 200 个并加“…”（只截摘要，正文末尾没有标记）；整段正文超过 886 个字符时截到 880 个并以“…（已截断）”结尾；标题超过 91 个字符时截到 90 个并加“…”。
+- `message-check` 只读：在 Grafana 上用合成告警试渲染仓库里的模板（不保存），每种情况既核对长度（按转发插件的拼接方式计算字节数和 UTF-16 长度），也核对实际触发了哪一级截断：
+  - `single alert, long summary`：单个告警、摘要很长 → 只截摘要（摘要以“…”结尾），正文末尾没有“…（已截断）”；
+  - `single alert, long alertname`：单个告警、`alertname` 很长 → 标题截断，正文以“…（已截断）”结尾；
+  - `50 alerts, 4-byte characters`：50 个告警、4 字节字符 → 摘要和正文都截断；
+  - `short alert`：短告警 → 摘要和正文都不截断。
+
+  任一情况超限、截断级别不符或渲染出错时以退出码 1 结束。不需要 Gotify 凭据。
+- 配置要求：webhook（`GRAFANA_DISPATCH_WEBHOOK_URL`、`GRAFANA_DISPATCH_HMAC_SECRET`）和 Gotify（`GRAFANA_ALERT_GOTIFY_URL`、`GRAFANA_ALERT_GOTIFY_TOKEN`）四个变量都未设置时命令什么也不改，也不需要 Grafana 地址和 token；只设置了一部分时报错退出，不写入任何内容，避免路由指向不存在的 contact point。地址必须是 https；写入出错时只报告操作和 HTTP 状态，不回显请求内容。
 - 策略树写入时带 `X-Disable-Provenance`，Grafana 网页上仍可修改根和其他路由；带 `akkiabot_sync != off` 标记的子路由每次执行都会被替换。contact point 由 API 预置，在网页上只读。
 
 ```bash
+# 只读：试渲染 Gotify 消息模板，核对转发后的长度
+op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync message-check
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync notifications
 # 只读回读：按 Grafana 中的策略树和规则，列出每条 akkiabot 规则在各环境下会发到哪些 contact point
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync routes
 ```
 
 - 模板指向评估生产规则的 stack（`prod-grafana`，§2）。在别的 stack 上执行成功不代表生产告警的路由已经改好。
-- `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-telegram`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS`。覆盖以仓库为准：`alerting/akkiabot.yaml` 的规则和该环境的“环境停止上报”规则在 Grafana 中缺少任何一条时，也标 `MISS`（“Grafana 中缺少该规则”），不会因为线上规则少了而静默通过。有 `MISS` 时以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
+- `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-gotify`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS`。覆盖以仓库为准：`alerting/akkiabot.yaml` 的规则和该环境的“环境停止上报”规则在 Grafana 中缺少任何一条时，也标 `MISS`（“Grafana 中缺少该规则”），不会因为线上规则少了而静默通过。有 `MISS` 时以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
 
 停用：删除通知策略中带 `akkiabot_sync != off` 标记的子路由，akkiabot 规则回到原来的路由。
 
-#### 告警 bot 的准备与 chat id
+#### 启用步骤与验收
 
-1. 负责人用 BotFather 新建专用告警 bot，把 token 填进 `prod-alert-telegram` 的 `bot_token`，再把 bot 拉进告警会话。
-2. bot 被拉进群时 Telegram 会产生一条 `my_chat_member` update（不受 privacy mode 影响，保留 24 小时）。在进程内用 bot token 调 `getUpdates`，取 `my_chat_member.chat.id`，经管道直接写入 `prod-alert-telegram` 的 `chat_id`，终端只输出会话类型和找到的数量，不输出 token 和 chat id。超过 24 小时或没取到时，请会话成员在群里发一条 `/start@<bot 用户名>` 后再取。
-3. 填好后执行上面的 `grafana-sync notifications`，再执行 `grafana-sync routes`，确认 production（包括 critical 规则）都到达 `akkiabot-telegram`，然后在 Grafana 的 contact point 页面对 `akkiabot-telegram` 点 Test（或 `POST /api/alertmanager/grafana/config/api/v1/receivers/test`），确认会话收到测试消息。
+1. 在 Gotify 上为 AkkiaBot 建专用 application，把 Gotify 根地址和该 application 的 token 填进 `prod-alert-gotify` 的 `url`、`app_token`。
+2. 执行 `grafana-sync message-check`，全部为 `ok`。
+3. 执行 `grafana-sync notifications`，再执行 `grafana-sync routes --env production`，确认 production（包括 critical 规则）都到达 `akkiabot-gotify`。
+4. 发三条测试通知（Grafana 的 contact point 页面对 `akkiabot-gotify` 点 Test，或 `POST /api/alertmanager/grafana/config/api/v1/receivers/test`），对应 `message-check` 中的单告警情况，每条都只能收到**一条** Telegram 消息、没有被拆分：
+   - 默认测试告警：摘要和正文都没有截断标记；
+   - 自定义告警，`summary` 注解为一千个字符左右的合成文本（摘要级）：摘要在第 200 个字符后以“…”结束，消息末尾**没有**“…（已截断）”；
+   - 自定义告警，`alertname` 标签为一千个字符左右的合成文本（正文级）：标题以“…”结尾，消息末尾是完整的“…（已截断）”。
 
 验证告警（只在预发布环境做）：停掉 redis 制造一次 `/readyz` 失败，大约 3 分钟后 `/readyz 失败` 进入 Firing，然后恢复：
 
