@@ -792,3 +792,109 @@ def test_refused_policy_tree_writes_nothing(capsys: pytest.CaptureFixture[str]) 
     assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 1
     assert "object_matchers" in capsys.readouterr().err
     assert [m for m, _, _ in fake.requests if m != "GET"] == []
+
+
+# ------------------------------------------------- read-only route check
+
+
+class RoutesGrafana(FakeGrafana):
+    """A stack after `notifications`: merged policy tree and live rules."""
+
+    def __init__(self, tree: dict[str, Any]) -> None:
+        super().__init__()
+        self.tree = tree
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append((request.method, request.url.path, None))
+        match request.method, request.url.path:
+            case "GET", "/api/v1/provisioning/policies":
+                return httpx.Response(200, json=self.tree)
+            case "GET", "/api/v1/provisioning/alert-rules":
+                rules = [
+                    {
+                        "uid": uid,
+                        "title": uid,
+                        "folderUID": "akkiabot",
+                        "labels": {"akkiabot_rule": uid, "severity": severity, **extra},
+                    }
+                    for uid, severity, extra in (
+                        ("akkiabot-readyz-failing", "critical", {}),
+                        ("akkiabot-env-missing-production", "critical", {}),
+                        ("akkiabot-env-missing-staging", "critical", {}),
+                        ("akkiabot-dispatch-heartbeat", "info", {"dispatch_only": "true"}),
+                    )
+                ]
+                rules.append({"uid": "x", "title": "x", "folderUID": "other", "labels": {}})
+                return httpx.Response(200, json=rules)
+        return httpx.Response(404)
+
+
+def test_route_receivers_follow_alertmanager_semantics() -> None:
+    tree = {
+        "receiver": "root",
+        "routes": [
+            {"receiver": "a", "object_matchers": [["x", "=", "1"]], "continue": True},
+            {
+                "object_matchers": [["y", "=~", "p|q"]],
+                "routes": [{"receiver": "c", "object_matchers": [["z", "!=", "0"]]}],
+            },
+            {"receiver": "d", "object_matchers": [["y", "=", "p"]]},
+        ],
+    }
+    assert grafana_sync.route_receivers(tree, {"x": "1"}) == ["a"]
+    assert grafana_sync.route_receivers(tree, {}) == ["root"]
+    # Child without a receiver inherits the parent's; first non-continue match stops.
+    assert grafana_sync.route_receivers(tree, {"y": "p", "z": "0"}) == ["root"]
+    assert grafana_sync.route_receivers(tree, {"x": "1", "y": "q", "z": "1"}) == ["a", "c"]
+    # Regular expressions are anchored.
+    assert grafana_sync.route_receivers(tree, {"y": "pp"}) == ["root"]
+
+
+@pytest.mark.usefixtures("grafana_env")
+def test_routes_check_passes_after_merge(capsys: pytest.CaptureFixture[str]) -> None:
+    config = grafana_sync.load_notifications()
+    fake = RoutesGrafana(grafana_sync.merge_policy_tree(EXISTING_TREE, config))
+    argv = ["routes", "--env", "production"]
+    assert grafana_sync.main(argv, transport=httpx.MockTransport(fake)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == [
+        "ok   production akkiabot-dispatch-heartbeat (info): akkiabot-dispatch",
+        "ok   production akkiabot-env-missing-production (critical): "
+        "akkiabot-dispatch, akkiabot-telegram",
+        "ok   production akkiabot-readyz-failing (critical): akkiabot-dispatch, akkiabot-telegram",
+    ]
+    assert all(m == "GET" for m, _, _ in fake.requests)
+
+
+@pytest.mark.usefixtures("grafana_env")
+def test_routes_check_reports_deployer_routes_that_intercept(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A deployer route without `continue` (fictional pager on severity=critical)
+    # stops critical alerts before the Telegram fallback: the check says so.
+    config = grafana_sync.load_notifications()
+    fake = RoutesGrafana(grafana_sync.merge_policy_tree(ONCALL_TREE, config))
+    argv = ["routes", "--env", "production"]
+    assert grafana_sync.main(argv, transport=httpx.MockTransport(fake)) == 1
+    out = capsys.readouterr().out
+    assert "MISS production akkiabot-readyz-failing (critical): akkiabot-dispatch, pager" in out
+    assert (
+        "MISS production akkiabot-env-missing-production (critical): akkiabot-dispatch, pager"
+        in out
+    )
+
+
+@pytest.mark.usefixtures("grafana_env")
+def test_routes_check_fails_while_alerts_still_reach_the_root(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = RoutesGrafana(EXISTING_TREE)
+    assert (
+        grafana_sync.main(["routes", "--env", "production"], transport=httpx.MockTransport(fake))
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert (
+        "MISS production akkiabot-readyz-failing (critical): grafana-default-email" in captured.out
+    )
+    assert "contact point" in captured.err

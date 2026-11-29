@@ -11,6 +11,9 @@ makes a Grafana Cloud stack match it:
   contact points and merge their routes into the notification policy tree
   (``alerting/notifications.yaml``, docs/observability.md §5.1). Skipped when
   neither is configured.
+* ``routes`` — read-only check: walk the live notification policy tree for
+  every akkiabot rule in each expected environment and verify it reaches the
+  webhook and the Telegram contact point (docs/observability.md §5.1).
 
 Credentials come from the environment, never from arguments::
 
@@ -273,6 +276,11 @@ class Grafana:
         self._check(response, f"删除告警规则组 {name}")
         return True
 
+    def alert_rules(self) -> list[dict[str, Any]]:
+        return self._check(
+            self.client.get("/api/v1/provisioning/alert-rules"), "读取告警规则"
+        ).json()
+
     def contact_points(self) -> list[dict[str, Any]]:
         return self._check(
             self.client.get("/api/v1/provisioning/contact-points"), "读取 contact point"
@@ -423,6 +431,82 @@ def notifications(
     return lines
 
 
+def _matches(labels: dict[str, str], matchers: Sequence[Sequence[str]]) -> bool:
+    for name, op, value in matchers:
+        actual = labels.get(name, "")
+        if op == "=":
+            ok = actual == value
+        elif op == "!=":
+            ok = actual != value
+        elif op in ("=~", "!~"):
+            # Alertmanager anchors regular expressions.
+            ok = (re.fullmatch(value, actual) is not None) == (op == "=~")
+        else:
+            raise SyncError(f"通知策略中的匹配运算符无法识别：{op}")
+        if not ok:
+            return False
+    return True
+
+
+def route_receivers(node: dict[str, Any], labels: dict[str, str]) -> list[str]:
+    """Receivers Alertmanager notifies for ``labels`` under ``node``.
+
+    Children are tried in order; a match stops the walk unless it has
+    ``continue``. Without a matching child the node's own receiver is used;
+    children inherit the receiver of their parent.
+    """
+    hit: list[str] = []
+    for child in node.get("routes") or []:
+        if child.get("matchers") or child.get("match") or child.get("match_re"):
+            raise SyncError(
+                "通知策略中有使用旧式 matchers 的子路由，无法回读，请改为 object_matchers"
+            )
+        if not _matches(labels, child.get("object_matchers") or []):
+            continue
+        inherited = {**child, "receiver": child.get("receiver") or node.get("receiver")}
+        hit.extend(route_receivers(inherited, labels))
+        if not child.get("continue"):
+            break
+    return hit or [str(node.get("receiver"))]
+
+
+def check_routes(grafana: Grafana, envs: Sequence[str]) -> tuple[list[str], bool]:
+    """Route every live akkiabot rule, as each environment would fire it."""
+    config = load_notifications()
+    dispatch = config["contact_point"]["uid"]
+    telegram = config["alert_contact_point"]["uid"]
+    tree = grafana.policies()
+    rules = [
+        r
+        for r in grafana.alert_rules()
+        if r.get("folderUID") == FOLDER_UID
+        and str((r.get("labels") or {}).get(RULE_LABEL, "")).startswith("akkiabot-")
+    ]
+    if not rules:
+        raise SyncError(f"文件夹 {FOLDER_UID} 中没有 akkiabot 告警规则，请先执行 sync")
+    lines, ok = [], True
+    for env in envs:
+        for rule in sorted(rules, key=lambda r: str(r["uid"])):
+            uid = str(rule["uid"])
+            # "Environment stopped reporting" rules are per environment.
+            if uid.startswith("akkiabot-env-missing-") and uid != f"akkiabot-env-missing-{env}":
+                continue
+            labels = {
+                **{k: str(v) for k, v in (rule.get("labels") or {}).items()},
+                "alertname": str(rule.get("title", "")),
+                "grafana_folder": FOLDER_TITLE,
+                "env": env,
+            }
+            got = route_receivers(tree, labels)
+            webhook_only = labels.get("dispatch_only") == "true" or labels.get("drill") == "true"
+            want = [dispatch] if webhook_only else [dispatch, telegram]
+            good = all(r in got for r in want)
+            ok &= good
+            severity = labels.get("severity", "-")
+            lines.append(f"{'ok  ' if good else 'MISS'} {env} {uid} ({severity}): {', '.join(got)}")
+    return lines, ok
+
+
 def discover(grafana: Grafana) -> dict[str, dict[str, str]]:
     sources = grafana.datasources()
     out: dict[str, dict[str, str]] = {}
@@ -499,6 +583,16 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
         "notifications",
         help="写入签名 webhook 与 Telegram contact point 并合并通知策略路由（均未配置时跳过）",
     )
+    routes_cmd = sub.add_parser(
+        "routes",
+        help="只读：按当前通知策略回读每条 akkiabot 规则在各环境下会发到哪些 contact point",
+    )
+    routes_cmd.add_argument(
+        "--env",
+        action="append",
+        dest="envs",
+        help="要检查的环境（可重复），默认取 alerting/env-missing.yaml 的 environments",
+    )
     args = parser.parse_args(argv)
     notify = {name: os.environ.get(name, "").strip() for name in NOTIFY_ENV}
     if args.command == "notifications" and not any(notify.values()):
@@ -509,6 +603,14 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
             grafana = Grafana(client)
             if args.command == "discover":
                 print(json.dumps(discover(grafana), ensure_ascii=False, indent=2))
+            elif args.command == "routes":
+                envs = args.envs or list(load_env_missing()["environments"])
+                lines, ok = check_routes(grafana, envs)
+                for line in lines:
+                    print(line)
+                if not ok:
+                    print("grafana_sync: 有规则未到达预期的 contact point", file=sys.stderr)
+                    return 1
             elif args.command == "notifications":
                 for line in notifications(
                     grafana,

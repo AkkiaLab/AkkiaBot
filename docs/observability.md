@@ -31,7 +31,7 @@ flowchart LR
 | `dev/dashboards.yaml` | 本地 `grafana/otel-lgtm` 的 dashboard provider。 |
 | `grafana-sync.env.tpl` | `scripts/grafana_sync.py` 的 1Password 引用（`staging-grafana`）。 |
 | `alerting/notifications.yaml` | 签名 webhook 与 Telegram 告警 contact point 及通知路由（`grafana-sync notifications`，§5.1）。 |
-| `grafana-notify.env.tpl` | `grafana-sync notifications` 的 1Password 引用（另含 `grafana-webhook`、`prod-alert-telegram`）。 |
+| `grafana-notify.env.tpl` | `grafana-sync notifications`、`routes` 的 1Password 引用：指向评估生产规则的 stack（`prod-grafana`），另含 `grafana-webhook`、`prod-alert-telegram`。 |
 
 ### 1.1 日志
 
@@ -89,7 +89,7 @@ flowchart LR
 
 ## 2. Grafana Cloud 与 1Password
 
-dev 和 staging 共用一个 Grafana Cloud stack，生产使用另一组凭据，同 Cloudflare 的划分方式一致。dashboard 和告警按 `env` 标签区分环境，所以也可以让生产写入同一个 stack，只要换用生产的 token。
+dev、staging 和生产目前写入同一个 Grafana Cloud stack（`staging-grafana` 与 `prod-grafana` 的 `grafana_url` 相同），各用一组凭据，同 Cloudflare 的划分方式一致。dashboard 和告警按 `env` 标签区分环境：同一组规则同时评估 staging 和 production 的序列，所以 production critical 告警也在这个 stack 中产生。将来生产改用独立 stack 时，§3 的 `sync` 和 §5.1 的 `notifications`、`routes` 都要对生产 stack 再执行一次。
 
 1Password vault `AkkiaBot` 中的条目：
 
@@ -177,7 +177,12 @@ akkiabot 告警同时发给签名 webhook（Multica 分派）和 Telegram 告警
 
 ```bash
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync notifications
+# 只读回读：按 Grafana 中的策略树和规则，列出每条 akkiabot 规则在各环境下会发到哪些 contact point
+op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync routes
 ```
+
+- 模板指向评估生产规则的 stack（`prod-grafana`，§2）。在别的 stack 上执行成功不代表生产告警的路由已经改好。
+- `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-telegram`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS` 并以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
 
 停用：删除通知策略中带 `akkiabot_sync != off` 标记的子路由，akkiabot 规则回到原来的路由。
 
@@ -185,7 +190,7 @@ op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sy
 
 1. 负责人用 BotFather 新建专用告警 bot，把 token 填进 `prod-alert-telegram` 的 `bot_token`，再把 bot 拉进告警会话。
 2. bot 被拉进群时 Telegram 会产生一条 `my_chat_member` update（不受 privacy mode 影响，保留 24 小时）。在进程内用 bot token 调 `getUpdates`，取 `my_chat_member.chat.id`，经管道直接写入 `prod-alert-telegram` 的 `chat_id`，终端只输出会话类型和找到的数量，不输出 token 和 chat id。超过 24 小时或没取到时，请会话成员在群里发一条 `/start@<bot 用户名>` 后再取。
-3. 填好后执行上面的 `grafana-sync notifications`，回读 contact point 与路由，然后在 Grafana 的 contact point 页面对 `akkiabot-telegram` 点 Test（或 `POST /api/alertmanager/grafana/config/api/v1/receivers/test`），确认会话收到测试消息。
+3. 填好后执行上面的 `grafana-sync notifications`，再执行 `grafana-sync routes`，确认 production（包括 critical 规则）都到达 `akkiabot-telegram`，然后在 Grafana 的 contact point 页面对 `akkiabot-telegram` 点 Test（或 `POST /api/alertmanager/grafana/config/api/v1/receivers/test`），确认会话收到测试消息。
 
 验证告警（只在预发布环境做）：停掉 redis 制造一次 `/readyz` 失败，大约 3 分钟后 `/readyz 失败` 进入 Firing，然后恢复：
 
