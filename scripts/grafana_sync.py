@@ -16,7 +16,11 @@ makes a Grafana Cloud stack match it:
   forwarded Telegram text stays within one chunk (docs/observability.md §5.1);
 * ``routes`` — read-only check: walk the live notification policy tree for
   every akkiabot rule in each expected environment and verify it reaches the
-  webhook and the Gotify contact point (docs/observability.md §5.1).
+  webhook and the Gotify contact point (docs/observability.md §5.1);
+* ``test-notification`` — send one test notification through the saved
+  Gotify contact point (its stored token, nothing read from the
+  environment) with Grafana's receiver test API, for the delivery check in
+  docs/observability.md §5.1.
 
 Credentials come from the environment, never from arguments::
 
@@ -324,6 +328,29 @@ class Grafana:
                 f"写入 contact point {contact_point['uid']} 失败：HTTP {response.status_code}"
             )
 
+    def namespace(self) -> str:
+        # "stacks-<id>" on Grafana Cloud, "default" on a local instance.
+        settings = self._check(self.client.get("/api/frontend/settings"), "读取实例设置").json()
+        return str(settings.get("namespace") or "default")
+
+    def receivers(self, namespace: str) -> list[dict[str, Any]]:
+        # Secure settings come back only as `secureFields` flags, never as values.
+        return self._check(
+            self.client.get(RECEIVERS_API.format(namespace=namespace)), "读取 receiver"
+        ).json()["items"]
+
+    def send_receiver_test(
+        self, namespace: str, name: str, integration: dict[str, Any], alert: dict[str, Any]
+    ) -> dict[str, Any]:
+        response = self.client.post(
+            f"{RECEIVERS_API.format(namespace=namespace)}/{name}/test",
+            json={"integration": integration, "alert": alert},
+        )
+        # The request carries the contact point settings: report the status only.
+        if response.is_error:
+            raise SyncError(f"发送测试通知失败：HTTP {response.status_code}")
+        return response.json()
+
     def policies(self) -> dict[str, Any]:
         return self._check(
             self.client.get("/api/v1/provisioning/policies"), "读取 notification policy"
@@ -340,6 +367,11 @@ class Grafana:
             ),
             "写入 notification policy",
         )
+
+
+#: Grafana 13 receiver API. Its ``/test`` subresource replaced the
+#: Alertmanager-compatible receiver test endpoint, which now answers 410.
+RECEIVERS_API = "/apis/notifications.alerting.grafana.app/v1beta1/namespaces/{namespace}/receivers"
 
 
 def load_notifications(path: Path = NOTIFICATIONS) -> dict[str, Any]:
@@ -500,6 +532,52 @@ def message_check(grafana: Grafana) -> tuple[list[str], bool]:
             + (f" ({'; '.join(problems)})" if problems else "")
         )
     return lines, ok
+
+
+#: Delivery tests (docs/observability.md §5.1): ``default`` sends Grafana's
+#: built-in test alert, the others the single-alert ``message-check`` cases.
+DELIVERY_TESTS: dict[str, str | None] = {
+    "default": None,
+    "long-summary": "single alert, long summary",
+    "long-alertname": "single alert, long alertname",
+}
+_URL = re.compile(r"\bhttps?://\S+")
+
+
+def send_test_notification(grafana: Grafana, case: str) -> str:
+    """Send one delivery test through the saved Gotify contact point."""
+    title = load_notifications()["alert_contact_point"]["name"]
+    namespace = grafana.namespace()
+    receiver = next((r for r in grafana.receivers(namespace) if r["spec"]["title"] == title), None)
+    if receiver is None:
+        raise SyncError(f"Grafana 中没有 contact point {title}，先执行 notifications")
+    integrations = receiver["spec"]["integrations"]
+    if len(integrations) != 1:
+        raise SyncError(
+            f"contact point {title} 应只有 1 个 integration，实际 {len(integrations)} 个"
+        )
+    # Passing the saved integration (uid + secureFields, no secret values)
+    # makes Grafana use the stored token instead of one from the request.
+    integration = {
+        k: integrations[0][k]
+        for k in ("uid", "type", "version", "disableResolveMessage", "settings", "secureFields")
+        if k in integrations[0]
+    }
+    alert: dict[str, Any] = {"labels": {}, "annotations": {}}
+    source = DELIVERY_TESTS[case]
+    if source is not None:
+        synthetic = message_cases()[source].alerts[0]
+        alert = {"labels": synthetic["labels"], "annotations": synthetic["annotations"]}
+    result = grafana.send_receiver_test(namespace, receiver["metadata"]["name"], integration, alert)
+    status = str(result.get("status", ""))
+    line = f"{case}: {title} {status or 'no status'}"
+    if result.get("duration"):
+        line += f" ({result['duration']})"
+    if status != "success":
+        # A delivery error may quote the target URL; keep it out of the output.
+        error = _URL.sub("<url>", str(result.get("error") or ""))[:300]
+        raise SyncError(f"{line}: {error}")
+    return line
 
 
 NEGATED_OP = {"=": "!=", "!=": "=", "=~": "!~", "!~": "=~"}
@@ -808,6 +886,11 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
         dest="envs",
         help="要检查的环境（可重复），默认取 alerting/env-missing.yaml 的 environments",
     )
+    test_cmd = sub.add_parser(
+        "test-notification",
+        help="经已保存的 Gotify contact point 发一条测试通知（Grafana 13 receiver 测试接口）",
+    )
+    test_cmd.add_argument("--case", choices=list(DELIVERY_TESTS), default="default")
     args = parser.parse_args(argv)
     notify = {name: os.environ.get(name, "").strip() for name in NOTIFY_ENV}
     if args.command == "notifications" and not any(notify.values()):
@@ -833,6 +916,8 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
                 if not ok:
                     print("grafana_sync: 有规则未到达预期的 contact point", file=sys.stderr)
                     return 1
+            elif args.command == "test-notification":
+                print(send_test_notification(grafana, args.case))
             elif args.command == "notifications":
                 for line in notifications(
                     grafana,

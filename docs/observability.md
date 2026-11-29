@@ -196,10 +196,18 @@ op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sy
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync notifications
 # 只读回读：按 Grafana 中的策略树和规则，列出每条 akkiabot 规则在各环境下会发到哪些 contact point
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync routes
+# 经已保存的 akkiabot-gotify 发一条测试通知（--case default | long-summary | long-alertname）
+op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync test-notification --case default
 ```
 
 - 模板指向评估生产规则的 stack（`prod-grafana`，§2）。在别的 stack 上执行成功不代表生产告警的路由已经改好。
 - `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-gotify`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS`。覆盖以仓库为准：`alerting/akkiabot.yaml` 的规则和该环境的“环境停止上报”规则在 Grafana 中缺少任何一条时，也标 `MISS`（“Grafana 中缺少该规则”），不会因为线上规则少了而静默通过。有 `MISS` 时以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
+
+- `test-notification` 调用 Grafana 13 的 receiver 测试接口 `POST /apis/notifications.alerting.grafana.app/v1beta1/namespaces/<namespace>/receivers/<receiver uid>/test`（`<namespace>` 取 `/api/frontend/settings` 的 `namespace`，Grafana Cloud 为 `stacks-<id>`）。它先从同一路径的 `GET .../receivers` 找到 `akkiabot-gotify`，把其中保存的 integration 原样放进请求体：带 `uid` 和 `secureFields`，Grafana 因此使用已保存的 Gotify token，命令本身只需要 Grafana 地址和 token（环境里的 Gotify 变量不会被使用）。contact point 不存在时先执行 `notifications`。接口返回 `success` 表示 Gotify 已接收，Telegram 是否收到仍要在告警会话里看；返回 `failure` 或 HTTP 错误时以退出码 1 结束，输出中的 URL 会被隐去。三种 `--case` 的告警内容：
+  - `default`：`alert` 的 `labels`、`annotations` 都为空，Grafana 填入自己的默认测试告警；
+  - `long-summary`：`message-check` 的 `single alert, long summary` 告警的 `labels`、`annotations`（`summary` 为一千个字符的合成文本）；
+  - `long-alertname`：`message-check` 的 `single alert, long alertname` 告警的 `labels`、`annotations`（`alertname` 为一千个字符的合成文本）。
+- Grafana 13 起旧的 Alertmanager 兼容测试接口已移除（调用返回 410，不发出任何消息），不要再用。
 
 停用：删除通知策略中带 `akkiabot_sync != off` 标记的子路由，akkiabot 规则回到原来的路由。
 
@@ -208,10 +216,10 @@ op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sy
 1. 在 Gotify 上为 AkkiaBot 建专用 application，把 Gotify 根地址和该 application 的 token 填进 `prod-alert-gotify` 的 `url`、`app_token`。
 2. 执行 `grafana-sync message-check`，全部为 `ok`。
 3. 执行 `grafana-sync notifications`，再执行 `grafana-sync routes --env production`，确认 production（包括 critical 规则）都到达 `akkiabot-gotify`。
-4. 发三条测试通知（Grafana 的 contact point 页面对 `akkiabot-gotify` 点 Test，或 `POST /api/alertmanager/grafana/config/api/v1/receivers/test`），对应 `message-check` 中的单告警情况，每条都只能收到**一条** Telegram 消息、没有被拆分：
-   - 默认测试告警：摘要和正文都没有截断标记；
-   - 自定义告警，`summary` 注解为一千个字符左右的合成文本（摘要级）：摘要在第 200 个字符后以“…”结束，消息末尾**没有**“…（已截断）”；
-   - 自定义告警，`alertname` 标签为一千个字符左右的合成文本（正文级）：标题以“…”结尾，消息末尾是完整的“…（已截断）”。
+4. 依次执行 `grafana-sync test-notification --case default`、`--case long-summary`、`--case long-alertname`，三条都输出 `success`（也可以在 Grafana 的 contact point 页面对 `akkiabot-gotify` 点 Test，只能发默认测试告警）。每条都只能收到**一条** Telegram 消息、没有被拆分：
+   - `default`：摘要和正文都没有截断标记；
+   - `long-summary`（摘要级）：摘要在第 200 个字符后以“…”结束，消息末尾**没有**“…（已截断）”；
+   - `long-alertname`（正文级）：标题以“…”结尾，消息末尾是完整的“…（已截断）”。
 
 验证告警（只在预发布环境做）：停掉 redis 制造一次 `/readyz` 失败，大约 3 分钟后 `/readyz 失败` 进入 Firing，然后恢复：
 
