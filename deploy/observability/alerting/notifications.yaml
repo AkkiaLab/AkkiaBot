@@ -1,21 +1,22 @@
-# Optional signed webhook for alert notifications, applied by
-# `scripts/grafana_sync.py notifications` (docs/observability.md §5.1). Nothing
-# is changed when no webhook URL is configured.
+# Alert notifications, applied by `scripts/grafana_sync.py notifications`
+# (docs/observability.md §5.1): a signed webhook for Multica dispatch and a
+# Telegram chat as the independent human channel. Nothing is changed when
+# neither is configured.
 #
-# - The webhook URL and HMAC secret are not here: they come from the
-#   environment (see grafana-notify.env.tpl).
+# - Webhook URL, HMAC secret, Telegram bot token and chat id are not here:
+#   they come from the environment (see grafana-notify.env.tpl).
 # - Only routes carrying the marker matcher `akkiabot_sync != off` are owned
 #   by this file and replaced on every run. Every other route, their order,
-#   and the root (the default email receiver) are kept as they are. An alert
-#   labelled `akkiabot_sync: "off"` skips both routes below.
+#   and the root (Grafana's default email receiver) are kept as they are. An
+#   alert labelled `akkiabot_sync: "off"` skips both routes below.
 # - `dispatch_route` goes first with `continue`, so it sees every akkiabot
 #   alert without changing how the other routes match.
 # - Alertmanager semantics: once a child route matches, the parent's receiver
-#   is no longer used. `email_route` restores the root email for exactly the
-#   akkiabot alerts that used to fall through to the root: it goes last
-#   (after routes that stop matching) and excludes alerts matched by other
-#   `continue` routes. Rules labelled `dispatch_only: "true"` or
-#   `drill: "true"` (meant only for the webhook receiver) skip email.
+#   is no longer used. `alert_route` takes over exactly the akkiabot alerts
+#   that used to fall through to the root and sends them to Telegram instead:
+#   it goes last (after routes that stop matching) and excludes alerts
+#   matched by other `continue` routes. Rules labelled `dispatch_only: "true"`
+#   or `drill: "true"` (meant only for the webhook receiver) skip it.
 # Avoid dollar signs: kept consistent with the provisioning files.
 contact_point:
   uid: akkiabot-dispatch
@@ -40,8 +41,19 @@ dispatch_route:
   # (same fingerprint and startsAt); a long interval just saves requests.
   repeat_interval: 24h
   continue: true
-email_route:
-  # The receiver is filled in with the root's receiver.
+alert_contact_point:
+  uid: akkiabot-telegram
+  name: akkiabot-telegram
+  type: telegram
+  disableResolveMessage: false
+  settings:
+    # Plain text: the default template carries label values and URLs that
+    # HTML/Markdown parsing could reject.
+    parse_mode: None
+    disable_web_page_preview: true
+alert_route:
+  # Takes over the akkiabot alerts that used to reach the root email receiver.
+  receiver: akkiabot-telegram
   object_matchers:
     - [akkiabot_rule, "=~", "akkiabot-.+"]
     - [dispatch_only, "!=", "true"]
