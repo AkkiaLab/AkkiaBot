@@ -328,14 +328,22 @@ class Grafana:
                 f"写入 contact point {contact_point['uid']} 失败：HTTP {response.status_code}"
             )
 
+    @staticmethod
+    def _check_status(response: httpx.Response, action: str) -> httpx.Response:
+        # For responses about contact points: the body may quote their
+        # settings or a downstream reply, so report the operation and status only.
+        if response.is_error:
+            raise SyncError(f"{action} 失败：HTTP {response.status_code}")
+        return response
+
     def namespace(self) -> str:
         # "stacks-<id>" on Grafana Cloud, "default" on a local instance.
-        settings = self._check(self.client.get("/api/frontend/settings"), "读取实例设置").json()
-        return str(settings.get("namespace") or "default")
+        response = self._check_status(self.client.get("/api/frontend/settings"), "读取实例设置")
+        return str(response.json().get("namespace") or "default")
 
     def receivers(self, namespace: str) -> list[dict[str, Any]]:
         # Secure settings come back only as `secureFields` flags, never as values.
-        return self._check(
+        return self._check_status(
             self.client.get(RECEIVERS_API.format(namespace=namespace)), "读取 receiver"
         ).json()["items"]
 
@@ -346,10 +354,7 @@ class Grafana:
             f"{RECEIVERS_API.format(namespace=namespace)}/{name}/test",
             json={"integration": integration, "alert": alert},
         )
-        # The request carries the contact point settings: report the status only.
-        if response.is_error:
-            raise SyncError(f"发送测试通知失败：HTTP {response.status_code}")
-        return response.json()
+        return self._check_status(response, "发送测试通知").json()
 
     def policies(self) -> dict[str, Any]:
         return self._check(
@@ -541,7 +546,6 @@ DELIVERY_TESTS: dict[str, str | None] = {
     "long-summary": "single alert, long summary",
     "long-alertname": "single alert, long alertname",
 }
-_URL = re.compile(r"\bhttps?://\S+")
 
 
 def send_test_notification(grafana: Grafana, case: str) -> str:
@@ -569,15 +573,14 @@ def send_test_notification(grafana: Grafana, case: str) -> str:
         synthetic = message_cases()[source].alerts[0]
         alert = {"labels": synthetic["labels"], "annotations": synthetic["annotations"]}
     result = grafana.send_receiver_test(namespace, receiver["metadata"]["name"], integration, alert)
-    status = str(result.get("status", ""))
-    line = f"{case}: {title} {status or 'no status'}"
-    if result.get("duration"):
-        line += f" ({result['duration']})"
-    if status != "success":
-        # A delivery error may quote the target URL; keep it out of the output.
-        error = _URL.sub("<url>", str(result.get("error") or ""))[:300]
-        raise SyncError(f"{line}: {error}")
-    return line
+    # Only fixed text reaches the terminal: Grafana's `error` field carries the
+    # downstream webhook's reply (status text, body) and may contain anything.
+    if result.get("status") != "success":
+        status = "failure" if result.get("status") == "failure" else "unexpected status"
+        raise SyncError(
+            f"{case}: {title} 测试通知未送达（{status}），原因见 Grafana contact point 页面"
+        )
+    return f"{case}: {title} success"
 
 
 NEGATED_OP = {"=": "!=", "!=": "=", "=~": "!~", "!~": "=~"}

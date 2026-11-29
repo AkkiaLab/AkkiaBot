@@ -196,14 +196,21 @@ op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sy
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync notifications
 # 只读回读：按 Grafana 中的策略树和规则，列出每条 akkiabot 规则在各环境下会发到哪些 contact point
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync routes
+```
+
+测试通知只需要目标 stack 的 Grafana 地址和 token，不要用上面的模板（`op run` 会一并读取 Gotify token 和 webhook HMAC 密钥）。`op run` 会解析环境变量中的 `op://` 引用，所以直接给出这两项：
+
+```bash
 # 经已保存的 akkiabot-gotify 发一条测试通知（--case default | long-summary | long-alertname）
-op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync test-notification --case default
+GRAFANA_URL=op://AkkiaBot/prod-grafana/grafana_url \
+GRAFANA_SA_TOKEN=op://AkkiaBot/prod-grafana/grafana_sa_token \
+  op run -- just grafana-sync test-notification --case default
 ```
 
 - 模板指向评估生产规则的 stack（`prod-grafana`，§2）。在别的 stack 上执行成功不代表生产告警的路由已经改好。
 - `routes` 只读，按 Alertmanager 的匹配顺序（含 `continue`、子路由继承 receiver）计算。每条规则用它在 Grafana 中的标签，加上 `alertname`、`grafana_folder` 和要检查的 `env`（默认取 `env-missing.yaml` 的 `environments`，可用 `--env production` 指定）。每条规则应到达 `akkiabot-dispatch` 和 `akkiabot-gotify`（`dispatch_only`/`drill` 规则只要求 webhook），否则标 `MISS`。覆盖以仓库为准：`alerting/akkiabot.yaml` 的规则和该环境的“环境停止上报”规则在 Grafana 中缺少任何一条时，也标 `MISS`（“Grafana 中缺少该规则”），不会因为线上规则少了而静默通过。有 `MISS` 时以退出码 1 结束。修改通知配置后的验收必须包含它对 `production` 的结果。
 
-- `test-notification` 调用 Grafana 13 的 receiver 测试接口 `POST /apis/notifications.alerting.grafana.app/v1beta1/namespaces/<namespace>/receivers/<receiver uid>/test`（`<namespace>` 取 `/api/frontend/settings` 的 `namespace`，Grafana Cloud 为 `stacks-<id>`）。它先从同一路径的 `GET .../receivers` 找到 `akkiabot-gotify`，把其中保存的 integration 原样放进请求体：带 `uid` 和 `secureFields`，Grafana 因此使用已保存的 Gotify token，命令本身只需要 Grafana 地址和 token（环境里的 Gotify 变量不会被使用）。contact point 不存在时先执行 `notifications`。接口返回 `success` 表示 Gotify 已接收，Telegram 是否收到仍要在告警会话里看；返回 `failure` 或 HTTP 错误时以退出码 1 结束，输出中的 URL 会被隐去。三种 `--case` 的告警内容：
+- `test-notification` 调用 Grafana 13 的 receiver 测试接口 `POST /apis/notifications.alerting.grafana.app/v1beta1/namespaces/<namespace>/receivers/<receiver uid>/test`（`<namespace>` 取 `/api/frontend/settings` 的 `namespace`，Grafana Cloud 为 `stacks-<id>`）。它先从同一路径的 `GET .../receivers` 找到 `akkiabot-gotify`，把其中保存的 integration 原样放进请求体：带 `uid` 和 `secureFields`，Grafana 因此使用已保存的 Gotify token，命令本身只需要 Grafana 地址和 token。contact point 不存在时先执行 `notifications`。接口返回 `success` 表示 Gotify 已接收，Telegram 是否收到仍要在告警会话里看；返回 `failure` 或 HTTP 错误时以退出码 1 结束。Grafana 的错误字段会带上下游 webhook 的回应，可能含敏感内容，所以命令只输出固定的操作和状态，不输出任何响应原文；失败原因到 Grafana 的 contact point 页面查看。三种 `--case` 的告警内容：
   - `default`：`alert` 的 `labels`、`annotations` 都为空，Grafana 填入自己的默认测试告警；
   - `long-summary`：`message-check` 的 `single alert, long summary` 告警的 `labels`、`annotations`（`summary` 为一千个字符的合成文本）；
   - `long-alertname`：`message-check` 的 `single alert, long alertname` 告警的 `labels`、`annotations`（`alertname` 为一千个字符的合成文本）。

@@ -1170,14 +1170,18 @@ class ReceiverTestGrafana(FakeGrafana):
         result: dict[str, Any] | None = None,
         status: int = 200,
         items: list[dict[str, Any]] | None = None,
+        fail_path: str | None = None,
     ) -> None:
         super().__init__()
+        self.fail_path = fail_path
         self.result = result or {"status": "success", "duration": "120ms"}
         self.status = status
         self.items = RECEIVER_ITEMS if items is None else items
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         super().__call__(request)
+        if request.url.path == self.fail_path:
+            return httpx.Response(400, json={"message": LEAK})
         match request.method, request.url.path:
             case "GET", "/api/frontend/settings":
                 return httpx.Response(200, json={"namespace": "stacks-fictional"})
@@ -1207,30 +1211,46 @@ def test_test_notification_uses_the_saved_contact_point(
         alert = grafana_sync.message_cases()[source].alerts[0]
         assert body["alert"] == {"labels": alert["labels"], "annotations": alert["annotations"]}
     assert [p for m, p, _ in fake.requests if m == "POST"] == [f"{RECEIVERS}/fictional-uid/test"]
-    assert capsys.readouterr().out.strip() == f"{case}: akkiabot-gotify success (120ms)"
+    assert capsys.readouterr().out.strip() == f"{case}: akkiabot-gotify success"
+
+
+#: Stands in for whatever a downstream reply or Grafana error body may carry.
+LEAK = "fictional-leaked-detail https://gotify.example.invalid/message"
 
 
 @pytest.mark.usefixtures("grafana_env")
-def test_test_notification_reports_failures_without_urls(
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"status": "failure", "error": f"unexpected status code 401: {LEAK}"},
+        {"status": LEAK, "duration": LEAK},
+    ],
+)
+def test_test_notification_hides_delivery_errors(
+    capsys: pytest.CaptureFixture[str], result: dict[str, Any]
 ) -> None:
-    fake = ReceiverTestGrafana(
-        result={"status": "failure", "error": "Post https://gotify.example.invalid/message: 401"}
-    )
+    fake = ReceiverTestGrafana(result=result)
     assert grafana_sync.main(["test-notification"], transport=httpx.MockTransport(fake)) == 1
-    err = capsys.readouterr().err
-    assert "failure" in err
-    assert "401" in err
-    assert "gotify.example.invalid" not in err
+    captured = capsys.readouterr()
+    assert "测试通知未送达" in captured.err
+    assert "fictional-leaked-detail" not in captured.out + captured.err
+    assert "gotify.example.invalid" not in captured.out + captured.err
 
 
 @pytest.mark.usefixtures("grafana_env")
-def test_test_notification_hides_http_error_bodies(capsys: pytest.CaptureFixture[str]) -> None:
-    fake = ReceiverTestGrafana(result={"message": "https://gotify.example.invalid"}, status=400)
+@pytest.mark.parametrize(
+    "failing",
+    ["/api/frontend/settings", RECEIVERS, f"{RECEIVERS}/fictional-uid/test"],
+)
+def test_test_notification_hides_http_error_bodies(
+    capsys: pytest.CaptureFixture[str], failing: str
+) -> None:
+    fake = ReceiverTestGrafana(fail_path=failing)
     assert grafana_sync.main(["test-notification"], transport=httpx.MockTransport(fake)) == 1
-    err = capsys.readouterr().err
-    assert "HTTP 400" in err
-    assert "gotify.example.invalid" not in err
+    captured = capsys.readouterr()
+    assert "HTTP 400" in captured.err
+    assert "fictional-leaked-detail" not in captured.out + captured.err
+    assert "gotify.example.invalid" not in captured.out + captured.err
 
 
 @pytest.mark.usefixtures("grafana_env")
