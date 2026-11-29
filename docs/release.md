@@ -114,12 +114,12 @@ flowchart LR
 - `approve`：环境 `production`，等待维护者审批。智能体不审批。
 - `handoff`：向可选的发布通知 webhook 发送 `release-production-approved`，由接收方在运行机执行 `just release-deploy production vX.Y.Z`（未配置时手动执行）。该命令再次执行 `verify-formal`，并确认本次 tag 的 `生产发布 vX.Y.Z` 运行（master 上）`approve` 成功且有 `production` 环境的批准记录，否则不连接服务器。
 - 服务器侧 `deploy/upgrade.sh`（取自该 tag 的 commit，经 ssh 管道在 `AKKIABOT_PRODUCTION_SSH` 指定的主机、`AKKIABOT_PRODUCTION_DIR` 指定的目录中执行，见 §7「运行机部署目标」）：
-  1. 一次只允许一个升级（`flock`）；已在目标 sha 且健康时直接成功（失败重试同一版本是安全的）；
+  1. 一次只允许一个升级（`flock`）；已在目标 sha 且健康时直接成功（失败重试同一版本是安全的）；先前某次尝试已切换版本但重建 alloy 失败时（例如有迁移时以退出码 6 结束），重试会先补做重建，仍失败则以退出码 4 结束，可再次重试；
   2. 下载该 commit 的 compose、Alloy 配置、备份/恢复脚本和配置样例；
   3. 配置检查：新样例中的每个键在 `.env` / `app.env` 中都存在（只比较键名，不输出值）；
   4. 迁移门禁：新旧版本之间 `db/migrations/versions/` 有变化（旧版本未知也视为有变化）时，必须带 `--allow-migration`，即维护者已确认本次迁移；
   5. 按该 commit 的 compose 文件拉取新镜像（此时还不替换栈目录中的文件），同时拉取 `cloudflare/cloudflared:latest`：cloudflared 不固定版本，每次发版随之更新。拉取到的镜像或 cloudflared 的服务配置有变化时 `up` 会重建该容器，公网入口短暂中断；从固定标签切换到 `latest` 也算配置变化，即使两者指向同一镜像；
-  6. `backup.sh`，保存当前文件快照，替换文件和 `AKKIABOT_TAG`，`docker compose up -d --wait`；
+  6. `backup.sh`，保存当前文件快照，替换文件和 `AKKIABOT_TAG`，`docker compose up -d --wait`；Alloy 配置有变化时再强制重建 alloy（单文件 bind mount 不会跟随替换后的文件，见 `docs/operations.md` §5.1），没有变化时不重建；自动回滚恢复旧配置时同样处理；
   7. 回环 `/readyz` 健康检查；之后由工具检查公网 `/readyz`，失败时以退出码 9 结束（后端已切换，后续步骤停止，查因后重试同一 tag 或按 §4.4 回滚）；
   8. 切换后失败：无迁移时自动恢复快照并启动旧版本（退出码 7）；有迁移时**不回滚、不恢复数据库**，按 `docs/operations.md` §5.2 由人处理（退出码 6）；回滚也失败时退出码 8。
   9. 每次尝试追加到服务器上的 `releases.log`（权限 600，只在服务器，不进仓库或评论）。
@@ -146,7 +146,7 @@ flowchart LR
 | 封版锁定未生效 / 打 tag 失败 | 无正式 tag | 修复后重跑封版（幂等续做） |
 | 封版竞态 | 已撤销锁定，无正式 tag | 新 RC → 验收 → 封版 |
 | 生产审批未通过 | 不部署 | 维护者审批或重新运行同一 tag |
-| 生产部署失败 | 见退出码 4/5/6/7/8 | 4/5/7：查因后重试同一 tag；6/8：人工按 §5.2 |
+| 生产部署失败 | 见退出码 4/5/6/7/8 | 4/5/7：查因后重试同一 tag；6/8：人工按 §5.2（6 中只有 alloy 重建失败、`/readyz` 健康时，查因后重试同一 tag 即可） |
 
 ## 5. 发布窗口与加车（`release-window.yml`）
 
@@ -193,6 +193,6 @@ AKKIABOT_PRODUCTION_DIR=/srv/akkiabot/production
 
 ## 8. 测试与已知限制
 
-- `tests/release/` 用真实的本地 git 仓库（bare origin）和内存版 GitHub 覆盖：版本解析与语义排序、常规/小版本来源、冻结分类、PR 基分支检查、下车、连续上合与 merge 关系、重复/延迟/并发推送、已封版目标跳过与来源补传播、冲突暂停/去重/上下文/恢复/落地门禁、RC 过期、谱系基线与补丁分叉、封版的验收/过期/锁定未生效/竞态/幂等续做、正式 tag 门禁、生产审批阻断与同 tag 重试、发布窗口的跳过/幂等/延迟；`deploy/upgrade.sh` 用假的 docker/curl/op 覆盖成功、幂等重试、配置缺项、迁移门禁、拉取/备份失败不改动、部分失败自动回滚、迁移后失败不回滚、回滚失败。
+- `tests/release/` 用真实的本地 git 仓库（bare origin）和内存版 GitHub 覆盖：版本解析与语义排序、常规/小版本来源、冻结分类、PR 基分支检查、下车、连续上合与 merge 关系、重复/延迟/并发推送、已封版目标跳过与来源补传播、冲突暂停/去重/上下文/恢复/落地门禁、RC 过期、谱系基线与补丁分叉、封版的验收/过期/锁定未生效/竞态/幂等续做、正式 tag 门禁、生产审批阻断与同 tag 重试、发布窗口的跳过/幂等/延迟；`deploy/upgrade.sh` 用假的 docker/curl/op 覆盖成功、幂等重试、配置缺项、迁移门禁、拉取/备份失败不改动、部分失败自动回滚、迁移后失败不回滚、回滚失败，以及 Alloy 配置变化时重建 alloy（含回滚）、未变化时不重建、重建失败后由重试或下一次升级补做。
 - 真实 GitHub 规则集、App 权限、环境审批、发布通知 webhook、staging 部署与验收、ssh 生产通路无法在单元测试中覆盖，已在平台接入时单独演练；生产部署本身不在演练范围内。
 - `e2e-prune-trigger.yml` 只扫描 master 历史中的 `staging-acceptance`：RC 在上合到 master 之前（例如处于冲突暂停）写入的状态，要等上合后才会被统计。

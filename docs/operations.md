@@ -215,9 +215,10 @@ curl -fsSLo compose.yaml "$base/compose.yaml"       # compose 文件有变化时
 curl -fsSLo observability/config.alloy --create-dirs "$base/observability/config.alloy"
 sed -i "s/^AKKIABOT_TAG=.*/AKKIABOT_TAG=$NEW/" .env
 docker compose pull && docker compose up -d --wait
+docker compose up -d --wait --no-deps --force-recreate alloy   # config.alloy 有变化时
 ```
 
-`up` 会先用新镜像重新运行 `migrate`，成功后再替换 `app`。升级期间 bot 会有几秒到几十秒不处理 update；Telegram 会保留未拉取的 update，恢复后继续处理。新版本 `.env.example` 或 `app.env.example` 增加了配置项时，按 PR 说明补充到服务器上的文件。
+`up` 会先用新镜像重新运行 `migrate`，成功后再替换 `app`。Alloy 配置以单文件 bind mount 挂载，容器绑定的是创建时的那个文件（inode）；下载或复制会写出新文件，运行中的 Alloy 仍读旧配置，而 compose 服务定义没变时 `up` 也不会重建它，所以 `config.alloy` 有变化时要强制重建 alloy（`upgrade.sh` 比较新旧文件后自动执行，没有变化时不重建）。`app.env` 不受影响：compose 会比较 `env_file` 的内容，变化时自动重建 `app`。升级期间 bot 会有几秒到几十秒不处理 update；Telegram 会保留未拉取的 update，恢复后继续处理。新版本 `.env.example` 或 `app.env.example` 增加了配置项时，按 PR 说明补充到服务器上的文件。
 
 ### 5.2 回滚
 
