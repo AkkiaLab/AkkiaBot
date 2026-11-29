@@ -7,10 +7,13 @@ makes a Grafana Cloud stack match it:
   push endpoints Alloy needs (URLs and instance ids, no secrets);
 * ``sync`` — create the ``AkkiaBot`` folder, upload every dashboard
   (overwriting) and replace the ``akkiabot`` alert rule group;
-* ``notifications`` — optional: create or update a signed webhook contact
-  point and merge its routes into the notification policy tree
+* ``notifications`` — create or update the signed webhook and Telegram
+  contact points and merge their routes into the notification policy tree
   (``alerting/notifications.yaml``, docs/observability.md §5.1). Skipped when
-  no webhook URL is configured.
+  neither is configured.
+* ``routes`` — read-only check: walk the live notification policy tree for
+  every akkiabot rule in each expected environment and verify it reaches the
+  webhook and the Telegram contact point (docs/observability.md §5.1).
 
 Credentials come from the environment, never from arguments::
 
@@ -25,8 +28,10 @@ Typical use (1Password item ``staging-grafana``)::
 Local grafana/otel-lgtm needs no token: ``GRAFANA_URL=http://127.0.0.1:3000``.
 
 ``notifications`` reads the webhook endpoint and its HMAC secret from
-``GRAFANA_DISPATCH_WEBHOOK_URL`` / ``GRAFANA_DISPATCH_HMAC_SECRET`` (see
-``grafana-notify.env.tpl``); without a URL it changes nothing.
+``GRAFANA_DISPATCH_WEBHOOK_URL`` / ``GRAFANA_DISPATCH_HMAC_SECRET`` and the
+Telegram alert bot from ``GRAFANA_ALERT_TELEGRAM_BOT_TOKEN`` /
+``GRAFANA_ALERT_TELEGRAM_CHAT_ID`` (see ``grafana-notify.env.tpl``); with none
+of them set it changes nothing, with only some of them it refuses to write.
 """
 
 from __future__ import annotations
@@ -271,6 +276,11 @@ class Grafana:
         self._check(response, f"删除告警规则组 {name}")
         return True
 
+    def alert_rules(self) -> list[dict[str, Any]]:
+        return self._check(
+            self.client.get("/api/v1/provisioning/alert-rules"), "读取告警规则"
+        ).json()
+
     def contact_points(self) -> list[dict[str, Any]]:
         return self._check(
             self.client.get("/api/v1/provisioning/contact-points"), "读取 contact point"
@@ -283,7 +293,7 @@ class Grafana:
             )
         else:
             response = self.client.post("/api/v1/provisioning/contact-points", json=contact_point)
-        # The request carries the webhook URL and HMAC secret, and an error body
+        # The request carries the webhook URL, HMAC secret or bot token, and an error body
         # may echo request fields: report the operation and status only.
         if response.is_error:
             raise SyncError(
@@ -340,53 +350,177 @@ def _not_matched_by(route: dict[str, Any]) -> list[list[list[str]]]:
 
 
 def merge_policy_tree(tree: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch route first, other routes untouched, root email fallback last.
+    """Dispatch route first, other routes untouched, Telegram fallback last.
 
-    The email routes take over exactly the akkiabot alerts that used to reach
-    the root receiver: they come after every other route (so a matching route
-    without `continue` still stops them) and exclude alerts matched by other
-    routes with `continue`, which never reached the root either.
+    The fallback routes take over exactly the akkiabot alerts that used to
+    reach the root receiver: they come after every other route (so a matching
+    route without `continue` still stops them) and exclude alerts matched by
+    other routes with `continue`, which never reached the root either.
     """
     merged = copy.deepcopy(tree)
-    root_receiver = merged.get("receiver")
-    if not root_receiver:
+    if not merged.get("receiver"):
         raise SyncError("notification policy 没有根 receiver")
     marker = list(config["marker"])
     others = [r for r in merged.get("routes") or [] if not _owned_route(r, marker)]
     dispatch = copy.deepcopy(config["dispatch_route"])
     dispatch["object_matchers"] = [*dispatch["object_matchers"], marker]
-    base = [*config["email_route"]["object_matchers"], marker]
+    alert = config["alert_route"]
+    base = [*alert["object_matchers"], marker]
     combos: list[list[list[str]]] = [[]]
     for route in others:
         if route.get("continue"):
             combos = [c + part for c in combos for part in _not_matched_by(route)]
-    emails = [{"receiver": root_receiver, "object_matchers": base + combo} for combo in combos]
-    merged["routes"] = [dispatch, *others, *emails]
+    fallbacks = [
+        {"receiver": alert["receiver"], "object_matchers": base + combo} for combo in combos
+    ]
+    merged["routes"] = [dispatch, *others, *fallbacks]
     return merged
 
 
-def notifications(grafana: Grafana, *, url: str, secret: str) -> list[str]:
+NOTIFY_ENV = (
+    "GRAFANA_DISPATCH_WEBHOOK_URL",
+    "GRAFANA_DISPATCH_HMAC_SECRET",
+    "GRAFANA_ALERT_TELEGRAM_BOT_TOKEN",
+    "GRAFANA_ALERT_TELEGRAM_CHAT_ID",
+)
+# Telegram chat ids are integers (groups and channels are negative).
+_CHAT_ID = re.compile(r"-?[0-9]+")
+
+
+def notifications(
+    grafana: Grafana, *, url: str, secret: str, bot_token: str, chat_id: str
+) -> list[str]:
+    # Both receivers or none: writing the routes without the Telegram contact
+    # point would leave the fallback routes pointing at nothing.
+    missing = [
+        name
+        for name, value in zip(NOTIFY_ENV, (url, secret, bot_token, chat_id), strict=True)
+        if not value
+    ]
+    if missing:
+        raise SyncError(f"缺少环境变量 {', '.join(missing)}")
     if not url.startswith("https://"):
         raise SyncError("GRAFANA_DISPATCH_WEBHOOK_URL 必须是 https 地址")
-    if not secret:
-        raise SyncError("缺少环境变量 GRAFANA_DISPATCH_HMAC_SECRET")
+    if not _CHAT_ID.fullmatch(chat_id):
+        raise SyncError("GRAFANA_ALERT_TELEGRAM_CHAT_ID 必须是整数")
     config = load_notifications()
-    contact_point = copy.deepcopy(config["contact_point"])
-    contact_point["settings"]["url"] = url
-    contact_point["settings"]["hmacConfig"]["secret"] = secret
+    dispatch = copy.deepcopy(config["contact_point"])
+    dispatch["settings"]["url"] = url
+    dispatch["settings"]["hmacConfig"]["secret"] = secret
+    telegram = copy.deepcopy(config["alert_contact_point"])
+    telegram["settings"]["bottoken"] = bot_token
+    telegram["settings"]["chatid"] = chat_id
     # Read and validate everything before the first write, so a refused
     # policy tree leaves Grafana untouched.
     tree = merge_policy_tree(grafana.policies(), config)
     existing = {c.get("uid") for c in grafana.contact_points()}
-    grafana.put_contact_point(contact_point, exists=contact_point["uid"] in existing)
+    lines = []
+    # Contact points first: the policy tree may only reference existing ones.
+    for contact_point in (dispatch, telegram):
+        exists = contact_point["uid"] in existing
+        grafana.put_contact_point(contact_point, exists=exists)
+        lines.append(f"contact point {contact_point['uid']}: {'updated' if exists else 'created'}")
     grafana.put_policies(tree)
     marker = list(config["marker"])
     owned = sum(_owned_route(r, marker) for r in tree["routes"])
-    return [
-        f"contact point {contact_point['uid']}: {'updated' if contact_point['uid'] in existing else 'created'}",
-        f"notification policy: webhook route first, {owned - 1} email fallback route(s) last, "
-        f"{len(tree['routes']) - owned} other routes and root receiver {tree['receiver']} kept",
+    lines.append(
+        f"notification policy: webhook route first, {owned - 1} {telegram['uid']} fallback "
+        f"route(s) last, {len(tree['routes']) - owned} other routes and root receiver "
+        f"{tree['receiver']} kept"
+    )
+    return lines
+
+
+def _matches(labels: dict[str, str], matchers: Sequence[Sequence[str]]) -> bool:
+    for name, op, value in matchers:
+        actual = labels.get(name, "")
+        if op == "=":
+            ok = actual == value
+        elif op == "!=":
+            ok = actual != value
+        elif op in ("=~", "!~"):
+            # Alertmanager anchors regular expressions.
+            ok = (re.fullmatch(value, actual) is not None) == (op == "=~")
+        else:
+            raise SyncError(f"通知策略中的匹配运算符无法识别：{op}")
+        if not ok:
+            return False
+    return True
+
+
+def route_receivers(node: dict[str, Any], labels: dict[str, str]) -> list[str]:
+    """Receivers Alertmanager notifies for ``labels`` under ``node``.
+
+    Children are tried in order; a match stops the walk unless it has
+    ``continue``. Without a matching child the node's own receiver is used;
+    children inherit the receiver of their parent.
+    """
+    hit: list[str] = []
+    for child in node.get("routes") or []:
+        if child.get("matchers") or child.get("match") or child.get("match_re"):
+            raise SyncError(
+                "通知策略中有使用旧式 matchers 的子路由，无法回读，请改为 object_matchers"
+            )
+        if not _matches(labels, child.get("object_matchers") or []):
+            continue
+        inherited = {**child, "receiver": child.get("receiver") or node.get("receiver")}
+        hit.extend(route_receivers(inherited, labels))
+        if not child.get("continue"):
+            break
+    return hit or [str(node.get("receiver"))]
+
+
+def expected_rules(env: str) -> dict[str, str]:
+    """uid -> severity of every rule the repository expects for ``env``."""
+    rules = [*load_rule_group()["rules"], *env_missing_rules(load_env_missing(), [env])]
+    return {str(r["uid"]): str((r.get("labels") or {}).get("severity", "-")) for r in rules}
+
+
+def check_routes(grafana: Grafana, envs: Sequence[str]) -> tuple[list[str], bool]:
+    """Route every live akkiabot rule, as each environment would fire it.
+
+    Coverage comes from the repository: a rule expected for an environment but
+    missing in Grafana is reported (and fails the check) instead of being
+    silently skipped.
+    """
+    config = load_notifications()
+    dispatch = config["contact_point"]["uid"]
+    telegram = config["alert_contact_point"]["uid"]
+    tree = grafana.policies()
+    rules = [
+        r
+        for r in grafana.alert_rules()
+        if r.get("folderUID") == FOLDER_UID
+        and str((r.get("labels") or {}).get(RULE_LABEL, "")).startswith("akkiabot-")
     ]
+    if not rules:
+        raise SyncError(f"文件夹 {FOLDER_UID} 中没有 akkiabot 告警规则，请先执行 sync")
+    lines, ok = [], True
+    live = {str(r["uid"]) for r in rules}
+    for env in envs:
+        for uid, severity in sorted(expected_rules(env).items()):
+            if uid not in live:
+                ok = False
+                lines.append(f"MISS {env} {uid} ({severity}): Grafana 中缺少该规则")
+        for rule in sorted(rules, key=lambda r: str(r["uid"])):
+            uid = str(rule["uid"])
+            # "Environment stopped reporting" rules are per environment.
+            if uid.startswith("akkiabot-env-missing-") and uid != f"akkiabot-env-missing-{env}":
+                continue
+            labels = {
+                **{k: str(v) for k, v in (rule.get("labels") or {}).items()},
+                "alertname": str(rule.get("title", "")),
+                "grafana_folder": FOLDER_TITLE,
+                "env": env,
+            }
+            got = route_receivers(tree, labels)
+            webhook_only = labels.get("dispatch_only") == "true" or labels.get("drill") == "true"
+            want = [dispatch] if webhook_only else [dispatch, telegram]
+            good = all(r in got for r in want)
+            ok &= good
+            severity = labels.get("severity", "-")
+            lines.append(f"{'ok  ' if good else 'MISS'} {env} {uid} ({severity}): {', '.join(got)}")
+    return lines, ok
 
 
 def discover(grafana: Grafana) -> dict[str, dict[str, str]]:
@@ -463,25 +597,43 @@ def main(argv: Sequence[str] | None = None, transport: httpx.BaseTransport | Non
     )
     sub.add_parser(
         "notifications",
-        help="可选：写入签名 webhook contact point 并合并通知策略路由（未配置地址时跳过）",
+        help="写入签名 webhook 与 Telegram contact point 并合并通知策略路由（均未配置时跳过）",
+    )
+    routes_cmd = sub.add_parser(
+        "routes",
+        help="只读：按当前通知策略回读每条 akkiabot 规则在各环境下会发到哪些 contact point",
+    )
+    routes_cmd.add_argument(
+        "--env",
+        action="append",
+        dest="envs",
+        help="要检查的环境（可重复），默认取 alerting/env-missing.yaml 的 environments",
     )
     args = parser.parse_args(argv)
-    if (
-        args.command == "notifications"
-        and not os.environ.get("GRAFANA_DISPATCH_WEBHOOK_URL", "").strip()
-    ):
-        print("notifications: GRAFANA_DISPATCH_WEBHOOK_URL not set, nothing changed")
+    notify = {name: os.environ.get(name, "").strip() for name in NOTIFY_ENV}
+    if args.command == "notifications" and not any(notify.values()):
+        print("notifications: no webhook or Telegram settings, nothing changed")
         return 0
     try:
         with client_from_env(transport) as client:
             grafana = Grafana(client)
             if args.command == "discover":
                 print(json.dumps(discover(grafana), ensure_ascii=False, indent=2))
+            elif args.command == "routes":
+                envs = args.envs or list(load_env_missing()["environments"])
+                lines, ok = check_routes(grafana, envs)
+                for line in lines:
+                    print(line)
+                if not ok:
+                    print("grafana_sync: 有规则未到达预期的 contact point", file=sys.stderr)
+                    return 1
             elif args.command == "notifications":
                 for line in notifications(
                     grafana,
-                    url=os.environ.get("GRAFANA_DISPATCH_WEBHOOK_URL", "").strip(),
-                    secret=os.environ.get("GRAFANA_DISPATCH_HMAC_SECRET", "").strip(),
+                    url=notify["GRAFANA_DISPATCH_WEBHOOK_URL"],
+                    secret=notify["GRAFANA_DISPATCH_HMAC_SECRET"],
+                    bot_token=notify["GRAFANA_ALERT_TELEGRAM_BOT_TOKEN"],
+                    chat_id=notify["GRAFANA_ALERT_TELEGRAM_CHAT_ID"],
                 ):
                     print(line)
             else:
