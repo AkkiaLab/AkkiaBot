@@ -30,8 +30,8 @@ flowchart LR
 | `alerting/env-missing.yaml` | “环境停止上报”规则模板和预期环境列表（`environments`），由同步脚本按环境展开，追加到同一个规则组。 |
 | `dev/dashboards.yaml` | 本地 `grafana/otel-lgtm` 的 dashboard provider。 |
 | `grafana-sync.env.tpl` | `scripts/grafana_sync.py` 的 1Password 引用（`staging-grafana`）。 |
-| `alerting/notifications.yaml` | 可选的签名 webhook contact point 与通知路由（`grafana-sync notifications`，§5.1）。 |
-| `grafana-notify.env.tpl` | `grafana-sync notifications` 的 1Password 引用（另含 `grafana-webhook`）。 |
+| `alerting/notifications.yaml` | 签名 webhook 与 Telegram 告警 contact point 及通知路由（`grafana-sync notifications`，§5.1）。 |
+| `grafana-notify.env.tpl` | `grafana-sync notifications` 的 1Password 引用（另含 `grafana-webhook`、`prod-alert-telegram`）。 |
 
 ### 1.1 日志
 
@@ -100,6 +100,7 @@ dev 和 staging 共用一个 Grafana Cloud stack，生产使用另一组凭据�
 | | `grafana_sa_token` | Grafana 实例内的 service account token，角色为 Admin。`grafana_sync.py` 用它上传 dashboard 和告警。 |
 | | `prometheus_url`、`prometheus_user`、`loki_url`、`loki_user` | Alloy 的推送地址和实例 ID。不是密钥，可以用 `grafana_sync.py discover` 查出来再填入。 |
 | `prod-grafana` | 同上 | 生产。 |
+| `prod-alert-telegram` | `bot_token`、`chat_id` | 专用告警 bot 与接收会话（§5.1）。与生产 bot 分开，泄露时只需在 BotFather 撤销这个 bot。 |
 
 预发布机器上，`deploy/staging/grafana.env.tpl` 会把这些值渲染进 `.env`（`docs/operations.md` §8）。
 
@@ -156,28 +157,35 @@ dashboard 名为 **AkkiaBot**，顶部变量依次是数据源、`env`、日志�
 
 为什么需要“环境停止上报”：多个环境共用一个 stack 时，只要还有任一环境在上报，`/readyz 失败` 的查询就有数据，它的 noDataState 不会生效；某个环境的 Alloy 或主机失联后，它的序列只会被当作 MissingSeries 移除，不会告警（[Grafana 官方说明](https://grafana.com/docs/grafana/latest/alerting/guides/missing-data/)）。所以要对每个预期环境单独用 `absent()` 检测。预期环境列在 `alerting/env-missing.yaml` 的 `environments` 中：`staging` 和 `production`。临时指定可以用 `just grafana-sync sync --env staging --env production`。本地 lgtm 不加载这条模板。
 
-通知默认走 Grafana Cloud 的默认 notification policy 和 contact point（stack 所有者的邮箱）。另外可以选配一个签名 webhook，见 §5.1。
+akkiabot 告警同时发给签名 webhook（Multica 分派）和 Telegram 告警会话，见 §5.1。其他告警仍走 Grafana Cloud 的默认 notification policy 和 contact point。
 
-### 5.1 可选的签名 webhook
+### 5.1 签名 webhook 与 Telegram 通知
 
-需要把告警再发给外部系统时，`grafana-sync notifications` 会按 `alerting/notifications.yaml` 写入一个 webhook contact point（uid `akkiabot-dispatch`），并在通知策略树的根下加入自己的子路由；根和其他子路由的内容与顺序保持不变：
+`grafana-sync notifications` 按 `alerting/notifications.yaml` 写入两个 contact point：签名 webhook（uid `akkiabot-dispatch`，交给 Multica 分派）和 Telegram（uid `akkiabot-telegram`，发到告警会话，直接调用 Telegram Bot API，不依赖 Multica 及其所在主机），并在通知策略树的根下加入自己的子路由；根和其他子路由的内容与顺序保持不变：
 
 | 位置 | 匹配 | receiver | 说明 |
 | --- | --- | --- | --- |
 | 最前 | `akkiabot_rule =~ akkiabot-.+` | webhook | 每个告警实例单独通知（`group_by: [...]`），`repeat_interval: 24h`，`continue: true` |
-| 最后 | 同上，且 `dispatch_only != true`、`drill != true`，并排除其他 `continue` 子路由已匹配的告警 | 根的 receiver（邮件） | 继承根的分组和间隔 |
+| 最后 | 同上，且 `dispatch_only != true`、`drill != true`，并排除其他 `continue` 子路由已匹配的告警 | Telegram | 继承根的分组和间隔 |
 
 - 两条（或多条）路由都带标记匹配 `akkiabot_sync != off`，工具只替换带这个标记的路由，部署者自己的路由（包括按 `akkiabot_rule` 匹配的值班路由）不动。给告警加标签 `akkiabot_sync: "off"` 可让它不进入这些路由。
-- 为什么要补发邮件：Alertmanager 中只要有子路由匹配，父路由的 receiver 就不再使用。webhook 路由带 `continue`，不影响其他子路由的匹配，但会让原来落到根的告警不再发邮件。补发邮件路由只接管这部分告警：它排在其他子路由之后，被不带 `continue` 的子路由匹配的告警到不了它；被带 `continue` 的子路由匹配的告警原本也不会到根，所以按这些子路由的匹配条件取反后排除（取反拆成互不重叠的几条路由，一个告警最多匹配一条）。只给 webhook 接收方用的规则（标签 `dispatch_only: "true"` 或 `drill: "true"`）不发邮件。带 `continue` 的子路由若使用旧式 `matchers` 写法，命令会报错退出，不做修改。
+- 兜底路由为什么这样排：Alertmanager 中只要有子路由匹配，父路由的 receiver 就不再使用。webhook 路由带 `continue`，不影响其他子路由的匹配，但会让原来落到根的告警不再到达根。Telegram 兜底路由只接管这部分告警（原来发给根的默认邮件，邮件不再承担 akkiabot 告警）：它排在其他子路由之后，被不带 `continue` 的子路由匹配的告警到不了它；被带 `continue` 的子路由匹配的告警原本也不会到根，所以按这些子路由的匹配条件取反后排除（取反拆成互不重叠的几条路由，一个告警最多匹配一条）。只给 webhook 接收方用的规则（标签 `dispatch_only: "true"` 或 `drill: "true"`）不发 Telegram。带 `continue` 的子路由若使用旧式 `matchers` 写法，命令会报错退出，不做修改。
 - 签名：webhook 使用 Grafana 的 `hmacConfig`，签名头 `X-Grafana-Alerting-Signature` = HMAC-SHA256(`<X-Grafana-Alerting-Timestamp>:<原始 body>`)。接收方应校验签名和时间戳，并按 `fingerprint`、`startsAt`、`status` 对重发去重；载荷中的 `values`、`annotations` 带真实取值，接收方不应原样外传。
-- 可选：未设置 `GRAFANA_DISPATCH_WEBHOOK_URL` 时命令什么也不改，也不需要 Grafana 地址和 token。地址必须是 https；写入出错时只报告操作和 HTTP 状态，不回显请求内容。
-- 策略树写入时带 `X-Disable-Provenance`，Grafana 网页上仍可修改邮件相关设置；带 `akkiabot_sync != off` 标记的子路由每次执行都会被替换。contact point 由 API 预置，在网页上只读。
+- Telegram：消息用 Grafana 默认模板、纯文本（`parse_mode: None`，避免标签值被 HTML/Markdown 解析拒收），关闭链接预览。bot token 和 chat id 来自 `prod-alert-telegram`；chat id 必须是整数（群组为负数）。
+- 配置要求：webhook（`GRAFANA_DISPATCH_WEBHOOK_URL`、`GRAFANA_DISPATCH_HMAC_SECRET`）和 Telegram（`GRAFANA_ALERT_TELEGRAM_BOT_TOKEN`、`GRAFANA_ALERT_TELEGRAM_CHAT_ID`）四个变量都未设置时命令什么也不改，也不需要 Grafana 地址和 token；只设置了一部分时报错退出，不写入任何内容，避免路由指向不存在的 contact point。地址必须是 https；写入出错时只报告操作和 HTTP 状态，不回显请求内容。
+- 策略树写入时带 `X-Disable-Provenance`，Grafana 网页上仍可修改根和其他路由；带 `akkiabot_sync != off` 标记的子路由每次执行都会被替换。contact point 由 API 预置，在网页上只读。
 
 ```bash
 op run --env-file deploy/observability/grafana-notify.env.tpl -- just grafana-sync notifications
 ```
 
 停用：删除通知策略中带 `akkiabot_sync != off` 标记的子路由，akkiabot 规则回到原来的路由。
+
+#### 告警 bot 的准备与 chat id
+
+1. 负责人用 BotFather 新建专用告警 bot，把 token 填进 `prod-alert-telegram` 的 `bot_token`，再把 bot 拉进告警会话。
+2. bot 被拉进群时 Telegram 会产生一条 `my_chat_member` update（不受 privacy mode 影响，保留 24 小时）。在进程内用 bot token 调 `getUpdates`，取 `my_chat_member.chat.id`，经管道直接写入 `prod-alert-telegram` 的 `chat_id`，终端只输出会话类型和找到的数量，不输出 token 和 chat id。超过 24 小时或没取到时，请会话成员在群里发一条 `/start@<bot 用户名>` 后再取。
+3. 填好后执行上面的 `grafana-sync notifications`，回读 contact point 与路由，然后在 Grafana 的 contact point 页面对 `akkiabot-telegram` 点 Test（或 `POST /api/alertmanager/grafana/config/api/v1/receivers/test`），确认会话收到测试消息。
 
 验证告警（只在预发布环境做）：停掉 redis 制造一次 `/readyz` 失败，大约 3 分钟后 `/readyz 失败` 进入 Firing，然后恢复：
 

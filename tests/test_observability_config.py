@@ -470,7 +470,7 @@ def test_sync_env_option_overrides_expected_envs() -> None:
     assert all(r["ruleGroup"] == "akkiabot" for r in rules["rules"])
 
 
-# ------------------------------------------------- optional webhook notifications
+# ------------------------------------------------- webhook and Telegram notifications
 
 
 def test_rule_group_payload_maps_loki_and_refuses_unmapped_loki() -> None:
@@ -580,11 +580,18 @@ def test_policy_merge_keeps_every_other_delivery(tree: dict[str, Any]) -> None:
         )
         webhook_only = alert.get("dispatch_only") == "true" or alert.get("drill") == "true"
         expected = list(before)
-        if ours and webhook_only and before == [tree["receiver"]]:
-            expected = []
+        # Our alerts that used to reach the root email go to Telegram instead.
+        if ours and before == [tree["receiver"]]:
+            expected = [] if webhook_only else ["akkiabot-telegram"]
         if ours:
             expected = ["akkiabot-dispatch", *expected]
         assert _route(merged, alert) == expected, alert
+    # The root receiver stays, but no route of ours points at it any more.
+    assert all(
+        r["receiver"] != tree["receiver"]
+        for r in merged["routes"]
+        if grafana_sync._owned_route(r, config["marker"])
+    )
     # Idempotent: a second merge replaces our routes instead of stacking them.
     assert grafana_sync.merge_policy_tree(merged, config) == merged
     assert "$" not in (OBSERVABILITY / "alerting" / "notifications.yaml").read_text(
@@ -613,6 +620,7 @@ class NotifyGrafana(FakeGrafana):
                 points = [{"uid": "", "name": "email receiver", "type": "email"}]
                 if self.contact_exists:
                     points.append({"uid": "akkiabot-dispatch", "name": "akkiabot-dispatch"})
+                    points.append({"uid": "akkiabot-telegram", "name": "akkiabot-telegram"})
                 return httpx.Response(200, json=points)
             case "GET", "/api/v1/provisioning/policies":
                 self.requests.append(("GET", request.url.path, None))
@@ -620,27 +628,40 @@ class NotifyGrafana(FakeGrafana):
         return super().__call__(request)
 
 
-@pytest.mark.usefixtures("grafana_env")
-@pytest.mark.parametrize("exists", [False, True])
-def test_notifications_writes_contact_point_and_policy(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], exists: bool
-) -> None:
+# mock: fictional HMAC secret, not a real credential
+MOCK_HMAC_SECRET = "mock-hmac-secret-for-tests"
+# mock: fictional bot token, not a real credential
+MOCK_BOT_TOKEN = "123456:fake-bot-token-for-tests"
+MOCK_CHAT_ID = "-100123"
+
+
+@pytest.fixture
+def notify_env(monkeypatch: pytest.MonkeyPatch, grafana_env: None) -> None:
     monkeypatch.setenv("GRAFANA_DISPATCH_WEBHOOK_URL", "https://hook.example.invalid/")
-    # mock: fictional HMAC secret, not a real credential
-    mock_secret = "mock-hmac-secret-for-tests"
-    monkeypatch.setenv("GRAFANA_DISPATCH_HMAC_SECRET", mock_secret)
+    monkeypatch.setenv("GRAFANA_DISPATCH_HMAC_SECRET", MOCK_HMAC_SECRET)
+    monkeypatch.setenv("GRAFANA_ALERT_TELEGRAM_BOT_TOKEN", MOCK_BOT_TOKEN)
+    monkeypatch.setenv("GRAFANA_ALERT_TELEGRAM_CHAT_ID", MOCK_CHAT_ID)
+
+
+@pytest.mark.usefixtures("notify_env")
+@pytest.mark.parametrize("exists", [False, True])
+def test_notifications_writes_contact_points_and_policy(
+    capsys: pytest.CaptureFixture[str], exists: bool
+) -> None:
+    mock_secret = MOCK_HMAC_SECRET
     fake = NotifyGrafana(contact_exists=exists)
     assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 0
     calls = [(m, p) for m, p, _ in fake.requests]
-    write = (
-        ("PUT", "/api/v1/provisioning/contact-points/akkiabot-dispatch")
+    writes = [
+        ("PUT", f"/api/v1/provisioning/contact-points/{uid}")
         if exists
         else ("POST", "/api/v1/provisioning/contact-points")
-    )
+        for uid in ("akkiabot-dispatch", "akkiabot-telegram")
+    ]
     assert calls == [
         ("GET", "/api/v1/provisioning/policies"),
         ("GET", "/api/v1/provisioning/contact-points"),
-        write,
+        *writes,
         ("PUT", "/api/v1/provisioning/policies"),
     ]
     contact = fake.requests[2][2]
@@ -651,14 +672,22 @@ def test_notifications_writes_contact_point_and_policy(
         "timestampHeader": "X-Grafana-Alerting-Timestamp",
         "secret": mock_secret,
     }
+    telegram = fake.requests[3][2]
+    assert telegram["uid"] == "akkiabot-telegram"
+    assert telegram["type"] == "telegram"
+    assert telegram["settings"]["bottoken"] == MOCK_BOT_TOKEN
+    assert telegram["settings"]["chatid"] == MOCK_CHAT_ID
+    assert telegram["settings"]["parse_mode"] == "None"
     assert fake.headers[-1]["X-Disable-Provenance"] == "true"
-    assert fake.requests[3][2]["routes"][0]["receiver"] == "akkiabot-dispatch"
+    routes = fake.requests[4][2]["routes"]
+    assert routes[0]["receiver"] == "akkiabot-dispatch"
+    assert routes[-1]["receiver"] == "akkiabot-telegram"
     out = capsys.readouterr().out
-    assert mock_secret not in out
-    assert "hook.example" not in out
+    for leaked in (mock_secret, "hook.example", MOCK_BOT_TOKEN, MOCK_CHAT_ID):
+        assert leaked not in out
 
 
-@pytest.mark.usefixtures("grafana_env")
+@pytest.mark.usefixtures("notify_env")
 def test_notifications_require_https(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -683,19 +712,15 @@ class EchoingGrafana(NotifyGrafana):
         return super().__call__(request)
 
 
-@pytest.mark.usefixtures("grafana_env")
+@pytest.mark.usefixtures("notify_env")
 def test_contact_point_errors_do_not_echo_the_request(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("GRAFANA_DISPATCH_WEBHOOK_URL", "https://hook.example.invalid/")
-    # mock: fictional HMAC secret, not a real credential
-    mock_secret = "mock-hmac-secret-for-tests"
-    monkeypatch.setenv("GRAFANA_DISPATCH_HMAC_SECRET", mock_secret)
     fake = EchoingGrafana(contact_exists=False)
     assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 1
     captured = capsys.readouterr()
     assert "HTTP 400" in captured.err
-    for leaked in (mock_secret, "hook.example"):
+    for leaked in (MOCK_HMAC_SECRET, "hook.example", MOCK_BOT_TOKEN):
         assert leaked not in captured.err + captured.out
 
 
@@ -703,17 +728,43 @@ def test_contact_point_errors_do_not_echo_the_request(
 def test_notifications_are_optional(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("GRAFANA_DISPATCH_WEBHOOK_URL", raising=False)
+    for name in grafana_sync.NOTIFY_ENV:
+        monkeypatch.delenv(name, raising=False)
     fake = NotifyGrafana(contact_exists=False)
     assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 0
     assert "nothing changed" in capsys.readouterr().out
     assert fake.requests == []
 
 
+@pytest.mark.usefixtures("notify_env")
+@pytest.mark.parametrize("name", grafana_sync.NOTIFY_ENV)
+def test_notifications_refuse_partial_settings(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    # Without the Telegram contact point the fallback routes would point at
+    # nothing (and without the webhook the dispatch route): write nothing.
+    monkeypatch.delenv(name)
+    fake = NotifyGrafana(contact_exists=False)
+    assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 1
+    assert name in capsys.readouterr().err
+    assert fake.requests == []
+
+
+@pytest.mark.usefixtures("notify_env")
+def test_notifications_require_integer_chat_id(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GRAFANA_ALERT_TELEGRAM_CHAT_ID", "@fictional_channel")
+    fake = NotifyGrafana(contact_exists=False)
+    assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 1
+    assert "整数" in capsys.readouterr().err
+    assert fake.requests == []
+
+
 def test_notifications_skip_without_any_grafana_settings(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for name in ("GRAFANA_URL", "GRAFANA_SA_TOKEN", "GRAFANA_DISPATCH_WEBHOOK_URL"):
+    for name in ("GRAFANA_URL", "GRAFANA_SA_TOKEN", *grafana_sync.NOTIFY_ENV):
         monkeypatch.delenv(name, raising=False)
     fake = NotifyGrafana(contact_exists=False)
     assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 0
@@ -735,14 +786,8 @@ class LegacyPolicyGrafana(NotifyGrafana):
         return super().__call__(request)
 
 
-@pytest.mark.usefixtures("grafana_env")
-def test_refused_policy_tree_writes_nothing(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("GRAFANA_DISPATCH_WEBHOOK_URL", "https://hook.example.invalid/")
-    # mock: fictional HMAC secret, not a real credential
-    mock_secret = "mock-hmac-secret-for-tests"
-    monkeypatch.setenv("GRAFANA_DISPATCH_HMAC_SECRET", mock_secret)
+@pytest.mark.usefixtures("notify_env")
+def test_refused_policy_tree_writes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     fake = LegacyPolicyGrafana(contact_exists=True)
     assert grafana_sync.main(["notifications"], transport=httpx.MockTransport(fake)) == 1
     assert "object_matchers" in capsys.readouterr().err
