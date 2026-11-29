@@ -18,6 +18,7 @@ tag="${AKKIABOT_TAG:-$(sed -n 's/^AKKIABOT_TAG=//p' .env)}"
 case "$*" in
   "compose "*" pull"*) [[ -z "${FAKE_PULL_FAIL:-}" ]] ;;
   "compose exec -T postgres pg_dump"*) [[ -z "${FAKE_BACKUP_FAIL:-}" ]] && echo dump ;;
+  *"--force-recreate alloy"*) [[ -z "${FAKE_ALLOY_FAIL:-}" ]] ;;
   "compose up"*) [[ "$tag" != "${FAKE_BAD_TAG:-none}" ]] && echo "$tag" > .running ;;
   *) exit 0 ;;
 esac
@@ -285,3 +286,61 @@ def test_rollback_recreates_alloy_with_the_old_config(stack: dict[str, Path]) ->
     assert proc.returncode == 7, proc.stderr
     assert config.read_text() == "// configuration of the old release\n"
     assert ups(stack) == ["docker compose up -d --wait", RECREATE_ALLOY] * 2
+
+
+PENDING = ".upgrade/alloy-recreate-pending"
+
+
+def test_plain_retry_on_current_sha_does_not_touch_compose(stack: dict[str, Path]) -> None:
+    assert run(stack, NEW, "--migrations", "unchanged").returncode == 0
+    stack["log"].write_text("")
+    assert run(stack, NEW, "--migrations", "unchanged").returncode == 0
+    assert ups(stack) == []
+    assert not (stack["dir"] / PENDING).exists()
+
+
+def test_retry_finishes_a_failed_alloy_recreation(stack: dict[str, Path]) -> None:
+    """With migrations the stack is switched and healthy when alloy fails; the
+    retry of the same sha must not report already-current without recreating it."""
+    put_alloy_config(stack, "// configuration of the old release\n")
+    first = run(stack, NEW, "--migrations", "changed", "--allow-migration", FAKE_ALLOY_FAIL="1")
+    assert first.returncode == 6, first.stderr
+    assert tag_of(stack) == NEW
+    assert (stack["dir"] / PENDING).exists()
+
+    stack["log"].write_text("")
+    still = run(stack, NEW, "--migrations", "changed", "--allow-migration", FAKE_ALLOY_FAIL="1")
+    assert still.returncode == 4
+    assert log(stack).rstrip().endswith("alloy-recreate-failed")
+    assert (stack["dir"] / PENDING).exists()
+
+    stack["log"].write_text("")
+    retry = run(stack, NEW, "--migrations", "changed", "--allow-migration")
+    assert retry.returncode == 0, retry.stderr
+    assert ups(stack) == ["docker compose up -d --wait", RECREATE_ALLOY]
+    assert log(stack).rstrip().endswith("already-current-alloy-recreated")
+    assert not (stack["dir"] / PENDING).exists()
+
+    again = run(stack, NEW, "--migrations", "changed", "--allow-migration")
+    assert again.returncode == 0
+    assert log(stack).rstrip().endswith("already-current")
+
+
+def test_next_upgrade_finishes_a_pending_alloy_recreation(stack: dict[str, Path]) -> None:
+    """The next release may ship the same config.alloy; the pending mark still counts."""
+    put_alloy_config(stack, "// configuration of the old release\n")
+    first = run(stack, NEW, "--migrations", "changed", "--allow-migration", FAKE_ALLOY_FAIL="1")
+    assert first.returncode == 6
+    newer = "c" * 40
+    stack["log"].write_text("")
+    proc = run(stack, newer, "--migrations", "unchanged")
+    assert proc.returncode == 0, proc.stderr
+    assert ups(stack) == ["docker compose up -d --wait", RECREATE_ALLOY]
+    assert not (stack["dir"] / PENDING).exists()
+
+
+def test_successful_rollback_clears_the_pending_mark(stack: dict[str, Path]) -> None:
+    put_alloy_config(stack, "// configuration of the old release\n")
+    proc = run(stack, NEW, "--migrations", "unchanged", FAKE_UNHEALTHY_TAG=NEW)
+    assert proc.returncode == 7
+    assert not (stack["dir"] / PENDING).exists()
