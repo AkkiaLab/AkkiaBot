@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Any
 
@@ -49,12 +50,12 @@ def _report(
 def test_describe_success_mentions_not_automated_steps() -> None:
     state, text = describe(_report("passed", "passed", not_automated=["turnstile"]))
     assert state == "success"
-    assert text == "2/2 个场景通过（运行 run-1）；1 项未自动化，见报告"
+    assert text == "全量验收：通过；有未自动化项，见报告"
 
 
 def test_describe_failure() -> None:
     state, text = describe(_report("passed", "skipped"))
-    assert (state, text) == ("failure", "1/2 个场景通过（运行 run-1）；1 个跳过（不计为通过）")
+    assert (state, text) == ("failure", "全量验收：未通过；有场景跳过、不计为通过")
 
 
 def test_record_gate_requires_every_scenario_executed() -> None:
@@ -70,8 +71,7 @@ def test_record_gate_requires_every_scenario_executed() -> None:
     assert report.status == "passed"
     assert not report.fully_executed()
     state, text = describe(report, SHA)
-    assert state == "failure"
-    assert "1 个跳过（不计为通过）" in text
+    assert (state, text) == ("failure", "全量验收：未通过；有场景跳过、不计为通过")
 
 
 def test_record_status_posts_through_gh_stdin() -> None:
@@ -89,7 +89,7 @@ def test_record_status_posts_through_gh_stdin() -> None:
     assert json.loads(kwargs["input"]) == {
         "state": "success",
         "context": STATUS_CONTEXT,
-        "description": "1/1 个场景通过（运行 run-1）",
+        "description": "全量验收：通过",
     }
 
 
@@ -301,17 +301,16 @@ def _diff_report(*statuses: str, verified: str | None = SHA, baseline: str = SHA
 def test_diff_record_success_names_baseline_and_scenarios() -> None:
     state, text = describe(_diff_report("passed"), SHA)
     assert state == "success"
-    assert text == (
-        f"差异验收（基线 {SHA_B[:7]}）：1/1 个选中场景通过（运行 run-2）；"
-        "2 个未涉及差异、未执行；场景 commands.s0"
-    )
+    assert text == f"差异验收（基线 {SHA_B[:7]}）：通过；场景 commands.s0"
 
 
 @pytest.mark.parametrize("selected", [("passed", "failed"), ("passed", "error")])
 def test_diff_record_fails_when_a_selected_scenario_fails(selected: tuple[str, ...]) -> None:
     state, text = describe(_diff_report(*selected), SHA)
     assert state == "failure"
-    assert text.startswith(f"差异验收（基线 {SHA_B[:7]}）：1/2 个选中场景通过")
+    assert text == (
+        f"差异验收（基线 {SHA_B[:7]}）：未通过；有场景未通过；场景 commands.s0、commands.s1"
+    )
 
 
 def test_diff_record_fails_when_a_selected_scenario_is_skipped() -> None:
@@ -322,15 +321,18 @@ def test_diff_record_fails_when_a_selected_scenario_is_skipped() -> None:
     report.finish()
     state, text = describe(report, SHA)
     assert state == "failure"
-    assert "0/1 个选中场景通过" in text
-    assert "1 个选中场景跳过（不计为通过）" in text
+    assert text == (
+        f"差异验收（基线 {SHA_B[:7]}）：未通过；选中场景有跳过、不计为通过；场景 commands.s0"
+    )
 
 
 def test_diff_record_still_requires_the_version_check() -> None:
     report = _diff_report("passed", verified=SHA_B, baseline="1" * 40)
     state, text = describe(report, SHA)
-    assert state == "failure"
-    assert "版本未保持一致" in text
+    assert (state, text) == (
+        "failure",
+        "差异验收（基线 1111111）：未通过；验收期间版本未保持一致；场景 commands.s0",
+    )
 
 
 def test_diff_record_description_fits_github_limit() -> None:
@@ -339,6 +341,31 @@ def test_diff_record_description_fits_github_limit() -> None:
     assert state == "success"
     assert len(text) <= 140
     assert text.endswith("…")
+    assert text.startswith(f"差异验收（基线 {SHA_B[:7]}）：通过；场景 commands.s0、")
+
+
+def _assert_public(text: str) -> None:
+    """The public status description carries no counts, run id or digits besides the baseline."""
+    assert "run-" not in text
+    assert "运行" not in text
+    rest = text.replace(SHA_B[:7], "").replace("1111111", "")
+    rest = re.sub(r"commands\.s\d+", "", rest)
+    assert not re.search(r"\d", rest), text
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        pytest.param(_report("passed", "passed", verified=SHA), id="full"),
+        pytest.param(_report("passed", "skipped", verified=SHA), id="full-skipped"),
+        pytest.param(_report("passed", "failed", verified=SHA_B), id="full-version-changed"),
+        pytest.param(_diff_report("passed", "failed"), id="diff"),
+        pytest.param(_diff_report("passed", verified=SHA_B, baseline="1" * 40), id="diff-version"),
+        pytest.param(_report("passed", not_automated=["turnstile"], verified=SHA), id="manual"),
+    ],
+)
+def test_status_description_publishes_no_measurements(report: Report) -> None:
+    _assert_public(describe(report, SHA)[1])
 
 
 def test_diff_report_markdown_lists_baseline_and_unrun_scenarios() -> None:
