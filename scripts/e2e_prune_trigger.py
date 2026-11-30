@@ -38,6 +38,9 @@ PAGE_SIZE = 100
 #: Upper bound on history pages (100 commits each). Exceeding it fails the job
 #: instead of reporting "no release" from an incomplete scan.
 MAX_PAGES = 100
+#: Explicit User-Agent for the webhook call. urllib's default ``Python-urllib/x.y``
+#: is blocked at the edge by Cloudflare Browser Integrity Check (HTTP 403).
+USER_AGENT = "akkiabot-e2e-prune-trigger/1.0"
 
 #: GraphQL call (query, variables) -> response JSON (``data`` / ``errors``).
 Graphql = Callable[[str, Mapping[str, Any]], Any]
@@ -172,6 +175,7 @@ def run(
         run_url = f"{server}/{repo}/actions/runs/{env['GITHUB_RUN_ID']}"
     headers = {
         "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
         # One clean-up per ISO week even if the workflow is re-run or retried.
         "Idempotency-Key": f"akkiabot-e2e-prune-{iso_week(now)}",
     }

@@ -111,6 +111,8 @@ def test_release_triggers_the_webhook_once_per_week() -> None:
     ((url, body, headers),) = post.calls
     assert url == MOCK_WEBHOOK_URL
     assert headers["Idempotency-Key"] == "akkiabot-e2e-prune-2026-W47"
+    # urllib's default Python-urllib UA is blocked by Cloudflare BIC (HTTP 403).
+    assert headers["User-Agent"] == "akkiabot-e2e-prune-trigger/1.0"
     assert [(r["sha"], r["state"]) for r in body["releases"]] == [
         ("c" * 40, "success"),
         ("a" * 40, "failure"),
