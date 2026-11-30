@@ -153,31 +153,36 @@ def describe(report: Report, sha: str | None = None) -> tuple[str, str]:
     every scenario; a diff run (``baseline_sha`` in the release record) must
     execute every selected scenario, and only unselected ones may be skipped
     (``Report.finish``). Skipped never counts as passed.
+
+    The description is written to the public repository, so it states only the
+    kind of run, the baseline, the verdict with qualitative reasons and (for a
+    diff run) the scenario names: no counts, pass rates or run id. Those stay in
+    the local report and the tool output (docs/e2e-acceptance.md §6.2).
     """
-    total = len(report.results)
-    passed = sum(r.status == "passed" for r in report.results)
-    skipped = sum(r.status == "skipped" for r in report.results)
     baseline = (report.release or {}).get("baseline_sha") if sha is not None else None
     ran = [r for r in report.results if r.skip_reason != "not_selected"]
     if baseline:
         ok = report.status == "passed"
-        parts = [
-            f"差异验收（基线 {baseline[:7]}）：{passed}/{len(ran)} 个选中场景通过"
-            f"（运行 {report.run_id}）",
-            f"{total - len(ran)} 个未涉及差异、未执行",
-        ]
-        if skipped > total - len(ran):
-            parts.append(f"{skipped - (total - len(ran))} 个选中场景跳过（不计为通过）")
+        head = f"差异验收（基线 {baseline[:7]}）"
+        skipped_note = "选中场景有跳过、不计为通过"
+        counted = ran
     else:
         ok = report.status == "passed" and report.fully_executed()
-        parts = [f"{passed}/{total} 个场景通过（运行 {report.run_id}）"]
-        if skipped:
-            parts.append(f"{skipped} 个跳过（不计为通过）")
-    ok = ok and (sha is None or release_consistent(report, sha))
-    if sha is not None and not release_consistent(report, sha):
-        parts.append("验收期间版本未保持一致")
+        head = "全量验收"
+        skipped_note = "有场景跳过、不计为通过"
+        counted = report.results
+    consistent = sha is None or release_consistent(report, sha)
+    ok = ok and consistent
+    reasons: list[str] = []
+    if any(r.status in ("failed", "error") for r in counted):
+        reasons.append("有场景未通过")
+    if any(r.status == "skipped" for r in counted):
+        reasons.append(skipped_note)
+    if not consistent:
+        reasons.append("验收期间版本未保持一致")
+    parts = [f"{head}：{'通过' if ok else '未通过'}", *reasons]
     if report.not_automated:
-        parts.append(f"{len(report.not_automated)} 项未自动化，见报告")
+        parts.append("有未自动化项，见报告")
     if baseline:
         # Last: the only part that may be cut off; the full list is in the report.
         parts.append("场景 " + "、".join(r.name for r in ran))
