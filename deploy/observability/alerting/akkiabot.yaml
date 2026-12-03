@@ -1,12 +1,12 @@
 # Grafana-managed alert rules (Grafana file-provisioning format).
 #
 # - Local development: mounted into grafana/otel-lgtm (deploy/compose.dev.yaml),
-#   where the Prometheus data source uid is literally `prometheus`.
+#   where the data source uids are `prometheus` and `loki`.
 # - Grafana Cloud: uploaded by `scripts/grafana_sync.py`, which swaps
-#   `datasourceUid: prometheus` for the stack's Prometheus data source uid.
+#   those uids for the stack's data source uids.
 #
-# Every query keeps the `env` label, so one rule alerts per environment
-# (staging / production). Thresholds are explained in docs/observability.md.
+# Rules carry an `env` label from the query or from a fixed environment.
+# Thresholds are explained in docs/observability.md.
 # Avoid dollar signs in this file: Grafana expands environment variables in
 # provisioning files.
 apiVersion: 1
@@ -185,3 +185,36 @@ groups:
             Mini App 上报的 turnstile_error 持续增长：新成员打不开或完不成人机验证，会一直处于禁言状态直到超时。
             检查 Turnstile 站点配置（允许的域名、site key）与 Cloudflare 状态；在 dashboard 日志面板筛选
             “captcha client event”，按 challenge_id 查看单次验证的完整链路。
+
+      - uid: akkiabot-service-message-delete-failed
+        title: 删除系统消息出现未知失败
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: loki
+            model:
+              refId: A
+              queryType: instant
+              expr: >-
+                sum(count_over_time({env="production",service="app",level="warning"}
+                |= "failed to delete service message"
+                | json log_message="message"
+                | __error__="" | log_message="failed to delete service message" [5m]))
+                or vector(0)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{ evaluator: { type: gt, params: [0] } }]
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        labels: { severity: warning, service: akkiabot, env: production }
+        annotations:
+          summary: 生产环境删除系统消息时出现未知失败
+          description: >-
+            最近 5 分钟出现 failed to delete service message 日志。
+            在 Loki 中查看生产 app 的 warning 日志，通过 trace_id 查找上下文。
