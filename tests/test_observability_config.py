@@ -56,13 +56,12 @@ def _exprs(panels: list[dict[str, Any]], ds_type: str) -> list[str]:
     return [t["expr"] for p in panels if p["datasource"]["type"] == ds_type for t in p["targets"]]
 
 
-def _rule_exprs(*, include_dispatch_only: bool = True) -> list[str]:
+def _prometheus_rule_exprs() -> list[str]:
     return [
         q["model"]["expr"]
         for rule in load_rule_group()["rules"]
-        if include_dispatch_only or rule["labels"].get("dispatch_only") != "true"
         for q in rule["data"]
-        if q["datasourceUid"] != "__expr__"
+        if q["datasourceUid"] == "prometheus"
     ]
 
 
@@ -140,6 +139,7 @@ def test_alert_rules_cover_required_conditions() -> None:
         "akkiabot-handler-error-rate",
         "akkiabot-llm-errors",
         "akkiabot-captcha-widget-errors",
+        "akkiabot-service-message-delete-failed",
     }
     for rule in rules.values():
         ref_ids = {q["refId"] for q in rule["data"]}
@@ -147,6 +147,15 @@ def test_alert_rules_cover_required_conditions() -> None:
         for query in rule["data"]:
             assert query["datasourceUid"] in {"prometheus", "loki", "__expr__"}
             assert query["model"]["refId"] == query["refId"]
+            if (
+                query["datasourceUid"] != "__expr__"
+                and rule["labels"].get("dispatch_only") != "true"
+            ):
+                expr = query["model"]["expr"]
+                if env := rule["labels"].get("env"):
+                    assert f'env="{env}"' in expr
+                else:
+                    assert "by (env)" in expr
         assert rule["annotations"]["summary"]
         # Webhook receivers tell environments apart by this label.
         assert rule["labels"].get("env", "production") in {"production", "staging"}
@@ -174,10 +183,8 @@ def test_polling_stalled_threshold_matches_docs_and_dashboard() -> None:
 
 
 def test_alert_rule_metrics_exist() -> None:
-    used = {m for expr in _rule_exprs() for m in METRIC.findall(expr)}
+    used = {m for expr in _prometheus_rule_exprs() for m in METRIC.findall(expr)}
     assert used <= _exported_series(), sorted(used - _exported_series())
-    for expr in _rule_exprs(include_dispatch_only=False):
-        assert "by (env)" in expr, "alerts fire per environment"
 
 
 def test_alert_file_has_no_env_interpolation() -> None:
@@ -264,14 +271,19 @@ def test_pick_datasource_prefers_stack_sources() -> None:
 
 
 def test_rule_group_payload_swaps_datasource() -> None:
-    payload = rule_group_payload(load_rule_group(), "grafanacloud-prom")
+    payload = rule_group_payload(load_rule_group(), "grafanacloud-prom", "grafanacloud-logs")
     assert payload["title"] == "akkiabot"
     assert payload["interval"] == 60
     for rule in payload["rules"]:
         assert rule["folderUID"] == "akkiabot"
         assert rule["ruleGroup"] == "akkiabot"
         uids = {q["datasourceUid"] for q in rule["data"]}
-        assert uids == {"grafanacloud-prom", "__expr__"}
+        datasource = (
+            "grafanacloud-logs"
+            if rule["uid"] == "akkiabot-service-message-delete-failed"
+            else "grafanacloud-prom"
+        )
+        assert uids == {datasource, "__expr__"}
         assert rule["labels"]["akkiabot_rule"] == rule["uid"]
     # The loaded file is not mutated.
     assert {q["datasourceUid"] for q in load_rule_group()["rules"][0]["data"]} == {
@@ -344,14 +356,14 @@ def test_sync_uploads_dashboards_and_rules(capsys: pytest.CaptureFixture[str]) -
     assert variables["loki"]["current"]["value"] == "grafanacloud-logs"
     _, _, rules = fake.requests[4]
     uids = [r["uid"] for r in rules["rules"]]
-    assert len(uids) == 7
+    assert len(uids) == 8
     assert all(r["labels"]["akkiabot_rule"] == r["uid"] for r in rules["rules"])
     assert uids[-2:] == [  # default expected envs
         "akkiabot-env-missing-staging",
         "akkiabot-env-missing-production",
     ]
     out = capsys.readouterr().out
-    assert "7 rules" in out
+    assert "8 rules" in out
     assert "fake-grafana-token" not in out
 
 
@@ -416,7 +428,7 @@ def test_readyz_probe_has_the_job_the_queries_use() -> None:
     text = ALLOY.read_text(encoding="utf-8")
     assert 'replacement  = "akkiabot-readyz"' in text
     assert "targets         = discovery.relabel.readyz.output" in text
-    exprs = _exprs(_panels(), "prometheus") + _rule_exprs()
+    exprs = _exprs(_panels(), "prometheus") + _prometheus_rule_exprs()
     probes = [e for e in exprs if "probe_success" in e]
     assert probes
     assert all('job="akkiabot-readyz"' in e for e in probes)
@@ -940,6 +952,18 @@ def test_expected_rules_cover_every_critical_rule_per_env() -> None:
     assert {"akkiabot-readyz-failing", "akkiabot-polling-stalled"} <= {
         uid for uid, severity in expected.items() if severity == "critical"
     }
+
+
+@pytest.mark.usefixtures("grafana_env")
+def test_routes_check_respects_fixed_rule_environment(capsys: pytest.CaptureFixture[str]) -> None:
+    config = grafana_sync.load_notifications()
+    fake = RoutesGrafana(grafana_sync.merge_policy_tree(EXISTING_TREE, config))
+    argv = ["routes", "--env", "staging", "--env", "production"]
+    assert grafana_sync.main(argv, transport=httpx.MockTransport(fake)) == 0
+    uid = "akkiabot-service-message-delete-failed"
+    assert [line for line in capsys.readouterr().out.splitlines() if uid in line] == [
+        f"ok   production {uid} (warning): akkiabot-dispatch, akkiabot-gotify"
+    ]
 
 
 @pytest.mark.usefixtures("grafana_env")
