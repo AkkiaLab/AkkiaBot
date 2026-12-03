@@ -140,7 +140,7 @@ dashboard 名为 **AkkiaBot**，顶部变量依次是数据源、`env`、日志�
 
 ## 5. 告警
 
-规则组 `akkiabot`，每分钟评估一次。每条规则都按 `env` 分别告警。
+规则组 `akkiabot`，每分钟评估一次。告警通过 `env` 区分环境。
 
 | 规则 | 条件 | 持续 | 无数据时 |
 | --- | --- | --- | --- |
@@ -150,6 +150,9 @@ dashboard 名为 **AkkiaBot**，顶部变量依次是数据源、`env`、日志�
 | handler 错误率升高 | 最近 5 分钟 `handler_errors_total / handler 调用次数 > 5%` | 1 分钟 | OK |
 | LLM 错误或超时持续出现 | 15 分钟内 `antispam_llm_errors_total` 增加 ≥ 3 | 5 分钟 | OK |
 | 验证页面人机验证组件持续报错 | 30 分钟内 `captcha_client_events_total{event="turnstile_error"}` 增加 ≥ 3 | 5 分钟 | OK（没有页面上报时不告警） |
+| 删除系统消息出现未知失败 | 生产 app 最近 5 分钟至少一条 `failed to delete service message` warning | 1 分钟（日志进入 Loki 后约 1–2 分钟触发） | 无匹配时查询返回 0，状态为 Normal |
+
+删除系统消息的告警只匹配 JSON 日志的 `message` 字段。预期删除失败和验证码提示删除失败各有独立的日志消息。
 
 告警依赖的带标签计数器在进程启动时就以 0 导出：`rate()` / `increase()` 看不到“首次出现就已经是 1”的序列，否则重启后第一次错误会被漏算。`handler_errors_total` 和 `handler_duration_seconds` 的 `handler` 序列在 `track_handler` 装饰（即 handler 注册）时创建，新增 handler 无需另外登记；`antispam_llm_errors_total` 的 `error` 取值来自 `akkiabot_antispam.FAIL_OPEN_ERRORS`（分类器 `FailOpenError` 的全部取值）；`captcha_client_events_total`、`captcha_client_event_rejects_total` 的取值来自事件接口的枚举（`services/captcha_telemetry.py`），由 `CaptchaService` 创建时导出。给告警新增带标签的计数器时，按同样方式从取值的来源预先初始化。
 
