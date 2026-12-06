@@ -1,0 +1,15 @@
+{
+  "source": "observed",
+  "reference": "https://core.telegram.org/bots/api#making-requests",
+  "note": "Only the presence of parameters.retry_after on a 429 was seen in this bot's logs; the wait value and the description wording are fictional, built from the Bot API documentation of ResponseParameters.",
+  "method": "deleteMessage",
+  "status": 429,
+  "body": {
+    "ok": false,
+    "error_code": 429,
+    "description": "Too Many Requests: retry after 42",
+    "parameters": {
+      "retry_after": 42
+    }
+  }
+}

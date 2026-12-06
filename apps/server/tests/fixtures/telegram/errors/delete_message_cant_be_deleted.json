@@ -1,0 +1,12 @@
+{
+  "source": "observed",
+  "reference": "https://core.telegram.org/bots/api#making-requests",
+  "note": "Description text seen in this bot's own production logs (as normalised by python-telegram-bot: 'Bad Request: ' stripped, first letter capitalised); the response envelope follows the Bot API documentation. Telegram's generic refusal: missing right, deletion time limit, or an undeletable notice.",
+  "method": "deleteMessage",
+  "status": 400,
+  "body": {
+    "ok": false,
+    "error_code": 400,
+    "description": "Bad Request: message can't be deleted"
+  }
+}

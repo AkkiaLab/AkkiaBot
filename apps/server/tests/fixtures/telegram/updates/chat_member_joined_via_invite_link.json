@@ -1,0 +1,56 @@
+{
+  "source": "documented",
+  "reference": "https://core.telegram.org/bots/api#chatmemberupdated",
+  "note": "A user joins through an invite link. Telegram shortens invite_link for anyone but its creator; the value here is a placeholder.",
+  "unparsed_fields": [],
+  "payload": {
+    "update_id": 900000001,
+    "chat_member": {
+      "chat": {
+        "id": -1001000000001,
+        "title": "Fixture Group",
+        "type": "supergroup"
+      },
+      "from": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      },
+      "date": 1767225600,
+      "old_chat_member": {
+        "user": {
+          "id": 10001,
+          "is_bot": false,
+          "first_name": "Alice",
+          "last_name": "Example",
+          "language_code": "en"
+        },
+        "status": "left"
+      },
+      "new_chat_member": {
+        "user": {
+          "id": 10001,
+          "is_bot": false,
+          "first_name": "Alice",
+          "last_name": "Example",
+          "language_code": "en"
+        },
+        "status": "member"
+      },
+      "invite_link": {
+        "invite_link": "https://t.me/+fixtureInviteLink...",
+        "creator": {
+          "id": 10002,
+          "is_bot": false,
+          "first_name": "Bob",
+          "language_code": "en"
+        },
+        "creates_join_request": false,
+        "is_primary": false,
+        "is_revoked": false
+      }
+    }
+  }
+}

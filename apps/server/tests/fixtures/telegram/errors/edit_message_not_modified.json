@@ -1,0 +1,12 @@
+{
+  "source": "documented",
+  "reference": "https://core.telegram.org/bots/api#making-requests",
+  "note": "Constructed: commonly reported wording when an edit would not change the message (e.g. a double tap on a settings button).",
+  "method": "editMessageText",
+  "status": 400,
+  "body": {
+    "ok": false,
+    "error_code": 400,
+    "description": "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message"
+  }
+}
