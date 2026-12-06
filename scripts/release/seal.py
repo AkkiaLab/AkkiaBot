@@ -3,7 +3,7 @@
 Order (docs/release.md §4), every step idempotent so a failed run is resumed
 by running it again:
 
-1. the newest RC of the version is accepted (``staging-acceptance=success``)
+1. the newest RC of the version is accepted by the staging release gate
    and still equals the branch head;
 2. the branch is added to the ``releases 封版`` ruleset (no updates, no
    deletion, no force push — PR merges and direct pushes are refused by
@@ -24,8 +24,25 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from scripts.release.git import Git
-from scripts.release.github import ACCEPTANCE_CONTEXT, SEALED_RULE_TYPES, GitHub
+from scripts.release.github import (
+    ACCEPTANCE_CONTEXT,
+    ALTERNATIVE_CONTEXT,
+    SEALED_RULE_TYPES,
+    GitHub,
+)
 from scripts.release.versions import ReleaseError, Version
+
+ALTERNATIVE_VERSION = Version.parse("v1.4.0")
+
+
+def acceptance_evidence(gh: GitHub, version: Version, sha: str) -> tuple[str | None, str | None]:
+    """Return the qualifying status context and the actual Telegram E2E state."""
+    state = gh.acceptance(sha)
+    if state == "success":
+        return ACCEPTANCE_CONTEXT, state
+    if version == ALTERNATIVE_VERSION and gh.acceptance(sha, ALTERNATIVE_CONTEXT) == "success":
+        return ALTERNATIVE_CONTEXT, state
+    return None, state
 
 
 @dataclass
@@ -55,8 +72,8 @@ def seal(
         _lock(gh, version, log)  # resume: make sure the lock is in place
         log(f"{version} 已封版并有正式 tag（{existing}），无需重复操作")
         return SealResult(version, existing, rc_tag, created=False)
-    state_accept = gh.acceptance(rc_sha)
-    if state_accept != "success":
+    evidence, state_accept = acceptance_evidence(gh, version, rc_sha)
+    if evidence is None:
         raise ReleaseError(
             f"{rc_tag}（{rc_sha[:12]}）的 {ACCEPTANCE_CONTEXT} 是 {state_accept or '未写入'}，不能封版"
         )
@@ -96,7 +113,14 @@ def _lock(gh: GitHub, version: Version, log: Callable[[str], None]) -> None:
     log(f"{version.branch} 已锁定（规则 {', '.join(sorted(SEALED_RULE_TYPES))} 已生效）")
 
 
-def verify_formal(git: Git, gh: GitHub, tag: str) -> tuple[Version, str]:
+@dataclass(frozen=True)
+class VerifiedRelease:
+    version: Version
+    sha: str
+    evidence: str
+
+
+def verify_formal(git: Git, gh: GitHub, tag: str) -> VerifiedRelease:
     """Gate of the production pipeline for a formal tag."""
     version = Version.parse(tag)
     state = git.state()
@@ -111,6 +135,7 @@ def verify_formal(git: Git, gh: GitHub, tag: str) -> tuple[Version, str]:
     latest = state.latest_rc(version)
     if latest is None or latest[1] != sha:
         raise ReleaseError(f"正式 tag {tag} 不在最新 RC 上")
-    if gh.acceptance(sha) != "success":
-        raise ReleaseError(f"{sha[:12]} 没有 {ACCEPTANCE_CONTEXT}=success")
-    return version, sha
+    evidence, _ = acceptance_evidence(gh, version, sha)
+    if evidence is None:
+        raise ReleaseError(f"{sha[:12]} 没有 {ACCEPTANCE_CONTEXT}=success 或适用的替代证据")
+    return VerifiedRelease(version, sha, evidence)

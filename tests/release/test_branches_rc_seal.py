@@ -1,11 +1,14 @@
 """Branch creation, PR guard, 下车, RC, baseline and sealing against a real git origin."""
 
+from argparse import Namespace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from scripts.release.branches import create_release, defer_features, guard_pr
-from scripts.release.github import FIX_LABEL, FORWARD_LABEL, PullRequest
+from scripts.release.cli import cmd_verify_formal
+from scripts.release.github import ACCEPTANCE_CONTEXT, FIX_LABEL, FORWARD_LABEL, PullRequest
 from scripts.release.rc import check_rc, create_rc, select_baseline
 from scripts.release.seal import seal, verify_formal
 from scripts.release.versions import ReleaseError, Version
@@ -195,7 +198,12 @@ def test_seal_happy_path_and_resume(repo: Repo, gh: FakeGitHub) -> None:
     assert not again.created
     assert repo.sha("refs/tags/v1.0.0") == sha
     gh.jobs.clear()
-    assert verify_formal(repo.git, gh, "v1.0.0") == (V("v1.0.0"), sha)
+    verified = verify_formal(repo.git, gh, "v1.0.0")
+    assert (verified.version, verified.sha, verified.evidence) == (
+        V("v1.0.0"),
+        sha,
+        ACCEPTANCE_CONTEXT,
+    )
 
 
 def test_seal_refuses_unaccepted_or_stale_rc(repo: Repo, gh: FakeGitHub) -> None:
@@ -243,7 +251,57 @@ def test_verify_formal_rejects_unsealed_or_moved(repo: Repo, gh: FakeGitHub) -> 
     with pytest.raises(ReleaseError, match="未封版"):
         verify_formal(repo.git, gh, "v1.0.0")
     gh.sealed.add("releases/v1.0.0")
-    assert verify_formal(repo.git, gh, "v1.0.0")[1] == sha
+    assert verify_formal(repo.git, gh, "v1.0.0").sha == sha
     gh.statuses[sha] = "failure"
     with pytest.raises(ReleaseError, match="staging-acceptance"):
         verify_formal(repo.git, gh, "v1.0.0")
+
+
+@pytest.mark.parametrize("version", ["v1.4.0", "v1.5.0"])
+def test_alternative_evidence_only_qualifies_for_v140(
+    repo: Repo, gh: FakeGitHub, version: str
+) -> None:
+    sha = _accepted_rc(repo, gh, version)
+    gh.statuses[sha] = "failure"
+    gh.record_alternative_evidence(sha)
+    if version == "v1.4.0":
+        assert seal(repo.git, gh, V(version)).sha == sha
+        assert verify_formal(repo.git, gh, version).sha == sha
+        assert gh.acceptance(sha) == "failure"
+    else:
+        with pytest.raises(ReleaseError, match="staging-acceptance"):
+            seal(repo.git, gh, V(version))
+
+
+@pytest.mark.parametrize(
+    ("telegram_state", "summary_text"),
+    [
+        ("success", "staging 真实 Telegram 验收通过"),
+        ("failure", "替代证据通过，Telegram 未验证"),
+    ],
+)
+def test_verify_formal_summary_reports_the_evidence_used(
+    repo: Repo,
+    gh: FakeGitHub,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    telegram_state: str,
+    summary_text: str,
+) -> None:
+    tag = "v1.4.0"
+    sha = _accepted_rc(repo, gh, tag)
+    gh.statuses[sha] = telegram_state
+    gh.record_alternative_evidence(sha)
+    seal(repo.git, gh, V(tag), log=lambda _: None)
+    output = tmp_path / "output"
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    assert cmd_verify_formal(repo.git, gh, Namespace(tag=tag)) == 0
+
+    expected = f"{tag} 可发布：{sha}（分支已封版、HEAD 一致、{summary_text}）\n"
+    assert capsys.readouterr().out == expected
+    assert summary.read_text() == expected
+    assert output.read_text() == f"sha={sha}\nversion={tag}\n"

@@ -337,3 +337,22 @@ def test_rollback_across_migration_is_refused(repo: Repo, gh: FakeGitHub) -> Non
     with pytest.raises(ReleaseError, match=r"§5\.2"):
         deploy.deploy(repo.git, gh, example_target("production"), "v1.0.0", run=runner)
     assert len(runner.calls) == 1  # only read the current version
+
+
+def test_window_uses_alternative_evidence_on_the_latest_v140_rc(repo: Repo, gh: FakeGitHub) -> None:
+    version = V("v1.4.0")
+    create_release(repo.git, version)
+    repo.commit(version.branch, "feature.txt", "one\n")
+    first, _ = create_rc(repo.git, gh, version)
+    gh.record_alternative_evidence(first.sha)
+    repo.commit(version.branch, "feature.txt", "two\n")
+    latest, _ = create_rc(repo.git, gh, version)
+    gh.statuses[latest.sha] = "failure"
+    assert run_window(repo.git, gh, RELEASE, version=version).failed
+    assert not gh.dispatched
+
+    gh.record_alternative_evidence(latest.sha)
+    report = run_window(repo.git, gh, RELEASE, version=version)
+    assert not report.failed
+    assert any("staging-alternative-evidence=success" in line for line in report.lines)
+    assert gh.dispatched == [(SEAL_WORKFLOW, {"version": str(version)})]

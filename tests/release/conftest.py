@@ -137,8 +137,18 @@ class FakeGitHub:
     on_seal: Callable[[str], None] | None = None
     seal_calls: list[tuple[str, bool]] = field(default_factory=list)
 
-    def acceptance(self, sha: str) -> str | None:
-        return self.statuses.get(sha)
+    alternative_statuses: dict[str, str] = field(default_factory=dict)
+    staging_ci: set[tuple[str, str]] = field(default_factory=set)
+
+    def acceptance(self, sha: str, context: str = "staging-acceptance") -> str | None:
+        statuses = self.statuses if context == "staging-acceptance" else self.alternative_statuses
+        return statuses.get(sha)
+
+    def staging_ci_passed(self, sha: str, branch: str) -> bool:
+        return (sha, branch) in self.staging_ci
+
+    def record_alternative_evidence(self, sha: str) -> None:
+        self.alternative_statuses[sha] = "success"
 
     def sealed_branches(self) -> set[str]:
         return set(self.sealed)
