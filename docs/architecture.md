@@ -95,7 +95,7 @@ flowchart LR
 | 前端 monorepo | **pnpm workspace** | 安装快、磁盘占用小；以后增加配置面板等页面时可以平滑扩展 | npm / bun workspace |
 | 前后端契约 | **OpenAPI → openapi-typescript** 生成 TS 类型，CI 检查生成结果是否过期 | 避免前端与后端的字段名、路径不一致 | 手写类型 |
 | Python lint / format / 类型 | **ruff**（lint + format）、**pyright**（standard 模式） | ruff 一个工具即可取代 black、isort、flake8、pyupgrade | mypy：更慢，对 PTB 和 SQLAlchemy 的类型推断不如 pyright |
-| Python 测试 | **pytest + pytest-asyncio**、respx（模拟 HTTP）、testcontainers 或 compose 中的 PostgreSQL（集成测试） | Telegram 交互通过伪造 `Update` 加 Bot mock 测试 | — |
+| Python 测试 | **pytest + pytest-asyncio**、respx（模拟 HTTP）、testcontainers 或 compose 中的 PostgreSQL（集成测试） | Telegram 交互通过伪造 `Update` 加 Bot mock 测试；真实形态的 update 和错误响应以脱敏夹具做契约测试（`apps/server/tests/fixtures/telegram/`） | — |
 | 前端 lint / 测试 | **Biome**、**Vitest** | 一个工具完成 lint 和 format，配置少 | ESLint + Prettier |
 | 任务入口 | **just**（`justfile`） | `just lint` / `just test` / `just dev` 统一调度 Python 与前端两侧命令 | Makefile：可以用，但跨平台和变量处理差一些 |
 | Git hooks | **pre-commit**（ruff、biome、gitleaks、基础检查） | 提交前统一检查，并做密钥扫描 | lefthook |

@@ -71,6 +71,11 @@
 - 只使用白名单中的两个测试账号和专用测试群（staging 发版验收使用单独的“AkkiaBot Staging 发版验收群”）；不删除群、不清理历史（需要时另行确认）。同一时间只在一台机器上运行验收。
 - 新功能需要真实验收时，在 `tools/e2e/src/akkiabot_e2e/scenarios.py` 增加场景，并用 `akkiabot_e2e.testing` 的模拟 transport 写单元测试；普通 CI 不发送真实消息。
 
+## Telegram 契约夹具
+
+- `apps/server/tests/fixtures/telegram/` 存放脱敏后的 Bot API 原始 update 和错误响应，`apps/server/tests/test_telegram_contract.py` 用它们验证 PTB 解析、handler 判定和“预期失败”的错误文案判定，随 `just test` 进入 CI。
+- 改动 handler 依赖的 update 字段或判定、按 Telegram 错误文案判定预期失败的逻辑，或升级 python-telegram-bot 的主次版本时，同步新增或更新夹具和测试里的期望表。夹具只用占位 id 和虚构名字，并标注来源分级（`observed` / `documented`），规则见该目录的 `README.md`。
+
 ## 群内公开消息
 
 - 群内公开发送、提到某个成员的提醒（入群验证提示、`/ban`、`/warn`、`/spam` 及反垃圾通知等）只显示名字片段，不带完整名字和 `@username`，因为有人用名字或用户名打广告。统一用 `akkiabot_core.telegram.public_name` 生成显示文本（超过 4 个字符时只保留首尾各 2 个字符），再包进 `tg://user?id=` 提及链接，提醒对象仍可点击识别；不要直接拼 `first_name` / `full_name` / `username`。只发给管理员的提及（如举报转人工时 @ 管理员）和用户主动查询的 `/id` 不受此限。真实验收中的检查见 `docs/e2e-acceptance.md`（`check_name_hidden`）。
