@@ -1,0 +1,48 @@
+{
+  "source": "documented",
+  "reference": "https://core.telegram.org/bots/api#message",
+  "note": "Join notice in a supergroup. Besides the documented new_chat_members array, the Bot API still sends the legacy undocumented new_chat_participant and new_chat_member fields, which python-telegram-bot keeps in api_kwargs.",
+  "unparsed_fields": ["message.new_chat_member", "message.new_chat_participant"],
+  "payload": {
+    "update_id": 900000101,
+    "message": {
+      "message_id": 501,
+      "from": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      },
+      "chat": {
+        "id": -1001000000001,
+        "title": "Fixture Group",
+        "type": "supergroup"
+      },
+      "date": 1767225600,
+      "new_chat_participant": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      },
+      "new_chat_member": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      },
+      "new_chat_members": [
+        {
+          "id": 10001,
+          "is_bot": false,
+          "first_name": "Alice",
+          "last_name": "Example",
+          "language_code": "en"
+        }
+      ]
+    }
+  }
+}

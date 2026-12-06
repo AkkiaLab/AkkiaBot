@@ -122,6 +122,12 @@ async def config_start(update: Update, context: Context, payload: StartPayload) 
     await message.reply_text(text, reply_markup=markup)
 
 
+def message_not_modified(exc: BadRequest) -> bool:
+    """Telegram refused an edit because nothing would change
+    ("Bad Request: message is not modified: ...")."""
+    return "not modified" in str(exc).lower()
+
+
 async def config_callback(update: Update, context: Context) -> None:
     """A toggle button was pressed: re-check the rights, apply, redraw the menu."""
     query = update.callback_query
@@ -164,7 +170,7 @@ async def config_callback(update: Update, context: Context) -> None:
         try:
             await query.edit_message_text(text, reply_markup=markup)
         except BadRequest as exc:
-            # "message is not modified": a double tap already showed this state.
-            if "not modified" not in str(exc).lower():
+            # A double tap already showed this state.
+            if not message_not_modified(exc):
                 raise
     await query.answer(CALLBACK_DONE)
