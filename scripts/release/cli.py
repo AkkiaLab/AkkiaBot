@@ -191,6 +191,8 @@ def cmd_window(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
 
 
 def cmd_deploy(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
+    if args.alternative and args.env != "staging":
+        raise ReleaseError("--alternative 仅用于 staging")
     target = deploy.resolve_target(args.env, ssh=args.ssh, directory=args.dir)
     deploy.check_dependencies(target, accept=args.accept)
     with deploy.environment_lock(target.name):
@@ -202,6 +204,7 @@ def cmd_deploy(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
                 args.tag,
                 scenarios=args.scenarios,
                 accept=args.accept,
+                alternative=args.alternative,
                 allow_migration=args.allow_migration,
             )
             _summary([f"### staging {args.tag}", *(f"- {line}" for line in staged.lines)])
@@ -302,7 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ssh", help="覆盖目标 ssh 主机（默认取 AKKIABOT_<ENV>_SSH；local 表示本机）")
     p.add_argument("--dir", help="覆盖目标目录（默认取 AKKIABOT_<ENV>_DIR，未配置时报错）")
     p.add_argument("--scenarios", help="staging：差异验收场景（逗号分隔）")
-    p.add_argument("--accept", action="store_true", help="staging：部署后在同一把锁内执行验收")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--accept", action="store_true", help="staging：部署后在同一把锁内执行验收")
+    modes.add_argument(
+        "--alternative", action="store_true", help="staging：核对并写入 v1.4.0 的替代证据"
+    )
     return parser
 
 

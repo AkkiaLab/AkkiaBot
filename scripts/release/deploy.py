@@ -38,7 +38,7 @@ from pathlib import Path
 from scripts.release.git import Git, GitError
 from scripts.release.github import GitHub
 from scripts.release.rc import check_rc, select_baseline
-from scripts.release.seal import verify_formal
+from scripts.release.seal import ALTERNATIVE_VERSION, verify_formal
 from scripts.release.versions import ReleaseError
 
 MIGRATIONS_DIR = "packages/core/src/akkiabot_core/db/migrations/versions"
@@ -492,6 +492,7 @@ def release_staging(
     *,
     scenarios: str | None,
     accept: bool,
+    alternative: bool = False,
     allow_migration: bool = False,
     run: Runner = _run,
     accept_run: Callable[[list[str]], int] | None = None,
@@ -505,7 +506,14 @@ def release_staging(
     from scripts.release import lease as staging_lease
 
     candidate = check_rc(git.state(), tag, gh.sealed_branches())
-    command = staging_acceptance_command(git, gh, candidate.sha, scenarios)
+    if alternative:
+        if candidate.version != ALTERNATIVE_VERSION or accept or scenarios:
+            raise ReleaseError("替代证据仅用于 v1.4.0，不能与真实 Telegram 验收同用")
+        if not gh.staging_ci_passed(candidate.sha, candidate.version.branch):
+            raise ReleaseError(
+                "RC 的 push CI 尚未通过 Python（含 PostgreSQL、Redis 集成）和前端检查"
+            )
+    command = [] if alternative else staging_acceptance_command(git, gh, candidate.sha, scenarios)
     lines: list[str] = []
     held = staging_lease.acquire(git, candidate.sha, tag)
     keep = False
@@ -539,6 +547,15 @@ def release_staging(
         lines += result.lines
         if result.code != 0:
             return StagingResult(result.code, lines)
+        if alternative:
+            check_alternative_staging(target, candidate.sha, run)
+            current = check_rc(git.state(), tag, gh.sealed_branches())
+            if current != candidate or result.sha != candidate.sha:
+                raise ReleaseError("替代验收期间 RC 变化，需要重新验收")
+            gh.record_alternative_evidence(candidate.sha)
+            lines.append("同 SHA 的 Python、PostgreSQL/Redis 集成、前端 CI 及 staging 检查通过")
+            lines.append("已写入 staging-alternative-evidence=success，Telegram 未验证")
+            return StagingResult(0, lines)
         lines.append(f"验收命令：`{' '.join(command)}`")
         if not accept:
             lines.append(
@@ -552,6 +569,25 @@ def release_staging(
     finally:
         if not keep and not staging_lease.release(git, held):
             lines.append("释放 staging 租约失败：它已过期并被接管，或已被人工释放")
+
+
+def check_alternative_staging(target: Target, sha: str, run: Runner) -> None:
+    proc = run(
+        host_shell(
+            target,
+            "docker compose config --quiet && "
+            "docker compose ps --status running --format '{{.Image}}' app",
+        ),
+        None,
+        None,
+    )
+    if proc.returncode or not proc.stdout.strip().endswith(f":{sha}"):
+        raise ReleaseError("staging Compose 配置检查失败或运行中的 app 镜像与 RC 不一致")
+    if not target.webapp_version_url:
+        raise ReleaseError("缺少 staging Mini App 地址")
+    base = target.webapp_version_url.removesuffix("/version.json")
+    if not http_ok(f"{base}/") or not http_ok(f"{base}/captcha"):
+        raise ReleaseError("staging Mini App 的首页或 captcha 页面冒烟失败")
 
 
 def staging_acceptance_command(git: Git, gh: GitHub, sha: str, scenarios: str | None) -> list[str]:

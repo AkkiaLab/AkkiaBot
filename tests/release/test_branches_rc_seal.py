@@ -247,3 +247,19 @@ def test_verify_formal_rejects_unsealed_or_moved(repo: Repo, gh: FakeGitHub) -> 
     gh.statuses[sha] = "failure"
     with pytest.raises(ReleaseError, match="staging-acceptance"):
         verify_formal(repo.git, gh, "v1.0.0")
+
+
+@pytest.mark.parametrize("version", ["v1.4.0", "v1.5.0"])
+def test_alternative_evidence_only_qualifies_for_v140(
+    repo: Repo, gh: FakeGitHub, version: str
+) -> None:
+    sha = _accepted_rc(repo, gh, version)
+    gh.statuses[sha] = "failure"
+    gh.record_alternative_evidence(sha)
+    if version == "v1.4.0":
+        assert seal(repo.git, gh, V(version)).sha == sha
+        assert verify_formal(repo.git, gh, version)[1] == sha
+        assert gh.acceptance(sha) == "failure"
+    else:
+        with pytest.raises(ReleaseError, match="staging-acceptance"):
+            seal(repo.git, gh, V(version))
