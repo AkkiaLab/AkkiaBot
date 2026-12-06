@@ -1,0 +1,39 @@
+{
+  "source": "documented",
+  "reference": "https://core.telegram.org/bots/api#message",
+  "note": "Leave notice; comes with the legacy undocumented left_chat_participant field.",
+  "unparsed_fields": ["message.left_chat_participant"],
+  "payload": {
+    "update_id": 900000102,
+    "message": {
+      "message_id": 502,
+      "from": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      },
+      "chat": {
+        "id": -1001000000001,
+        "title": "Fixture Group",
+        "type": "supergroup"
+      },
+      "date": 1767225600,
+      "left_chat_participant": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      },
+      "left_chat_member": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "last_name": "Example",
+        "language_code": "en"
+      }
+    }
+  }
+}
