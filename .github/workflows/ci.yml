@@ -71,7 +71,9 @@ jobs:
 
   python:
     needs: changes
-    if: needs.changes.outputs.python == 'true'
+    if: >-
+      needs.changes.outputs.python == 'true' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/releases/v1.4.0')
     runs-on: ubuntu-latest
     # Integration tests (migrations, repositories, Redis cache contract) run
     # against real services; locally they are skipped unless the same env
@@ -118,7 +120,9 @@ jobs:
 
   web:
     needs: changes
-    if: needs.changes.outputs.web == 'true'
+    if: >-
+      needs.changes.outputs.web == 'true' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/releases/v1.4.0')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

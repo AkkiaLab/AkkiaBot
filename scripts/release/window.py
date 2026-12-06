@@ -29,6 +29,7 @@ from scripts.release.git import Git, RepoState
 from scripts.release.github import GitHub
 from scripts.release.rc import Candidate, check_rc, create_rc
 from scripts.release.schedule import Phase, current_regular, window_at
+from scripts.release.seal import acceptance_evidence
 from scripts.release.versions import ReleaseError, Version
 
 RC_WORKFLOW = "release-rc.yml"
@@ -164,16 +165,17 @@ def run_window(
         report.failed = True
         report.lines.append(f"停止：{exc}")
         return report
-    acceptance = gh.acceptance(candidate.sha)
-    if acceptance != "success":
+    evidence, acceptance = acceptance_evidence(gh, target, candidate.sha)
+    if evidence is None:
         report.failed = True
         report.lines.append(
             f"停止：{tag} 的 staging-acceptance 是 {acceptance or '未写入'}，不封版"
         )
         return report
+    report.lines.append(f"{tag} 的封版依据：{evidence}=success")
     if dry_run:
-        report.lines.append(f"dry-run：{tag} 已通过 staging 验收，将触发 {SEAL_WORKFLOW} 封版")
+        report.lines.append(f"dry-run：将触发 {SEAL_WORKFLOW} 封版")
         return report
     gh.dispatch(SEAL_WORKFLOW, {"version": str(target)})
-    report.lines.append(f"{tag} 已通过 staging 验收，已触发 {SEAL_WORKFLOW} 封版并进入生产审批")
+    report.lines.append(f"{tag} 已触发 {SEAL_WORKFLOW} 封版并进入生产审批")
     return report

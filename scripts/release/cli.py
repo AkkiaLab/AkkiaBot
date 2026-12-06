@@ -16,7 +16,7 @@ from pathlib import Path
 
 from scripts.release import branches, cascade, deploy, rc, seal, window
 from scripts.release.git import Git
-from scripts.release.github import GhCli, GitHub
+from scripts.release.github import ALTERNATIVE_CONTEXT, GhCli, GitHub
 from scripts.release.schedule import Phase, current_regular, window_at
 from scripts.release.versions import ReleaseError, Version, next_regular
 
@@ -163,12 +163,17 @@ def cmd_seal(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
 
 
 def cmd_verify_formal(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
-    version, sha = seal.verify_formal(git, gh, args.tag)
+    result = seal.verify_formal(git, gh, args.tag)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with Path(output).open("a", encoding="utf-8") as handle:
-            handle.write(f"sha={sha}\nversion={version}\n")
-    _summary([f"{args.tag} 可发布：{sha}（分支已封版、HEAD 一致、staging 验收通过）"])
+            handle.write(f"sha={result.sha}\nversion={result.version}\n")
+    acceptance = (
+        "替代证据通过，Telegram 未验证"
+        if result.evidence == ALTERNATIVE_CONTEXT
+        else "staging 真实 Telegram 验收通过"
+    )
+    _summary([f"{args.tag} 可发布：{result.sha}（分支已封版、HEAD 一致、{acceptance}）"])
     return 0
 
 
@@ -191,6 +196,8 @@ def cmd_window(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
 
 
 def cmd_deploy(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
+    if args.alternative and args.env != "staging":
+        raise ReleaseError("--alternative 仅用于 staging")
     target = deploy.resolve_target(args.env, ssh=args.ssh, directory=args.dir)
     deploy.check_dependencies(target, accept=args.accept)
     with deploy.environment_lock(target.name):
@@ -202,6 +209,7 @@ def cmd_deploy(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
                 args.tag,
                 scenarios=args.scenarios,
                 accept=args.accept,
+                alternative=args.alternative,
                 allow_migration=args.allow_migration,
             )
             _summary([f"### staging {args.tag}", *(f"- {line}" for line in staged.lines)])
@@ -302,7 +310,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ssh", help="覆盖目标 ssh 主机（默认取 AKKIABOT_<ENV>_SSH；local 表示本机）")
     p.add_argument("--dir", help="覆盖目标目录（默认取 AKKIABOT_<ENV>_DIR，未配置时报错）")
     p.add_argument("--scenarios", help="staging：差异验收场景（逗号分隔）")
-    p.add_argument("--accept", action="store_true", help="staging：部署后在同一把锁内执行验收")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--accept", action="store_true", help="staging：部署后在同一把锁内执行验收")
+    modes.add_argument(
+        "--alternative", action="store_true", help="staging：核对并写入 v1.4.0 的替代证据"
+    )
     return parser
 
 
