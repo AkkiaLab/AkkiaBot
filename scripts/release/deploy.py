@@ -418,7 +418,7 @@ def deploy(
         candidate = check_rc(state, tag, gh.sealed_branches())
         sha = candidate.sha
     else:
-        _, sha = verify_formal(git, gh, tag)
+        sha = verify_formal(git, gh, tag).sha
         if not gh.approved_run(
             PRODUCTION_WORKFLOW, production_title(tag), APPROVE_JOB, "production"
         ):

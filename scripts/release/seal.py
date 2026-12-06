@@ -113,7 +113,14 @@ def _lock(gh: GitHub, version: Version, log: Callable[[str], None]) -> None:
     log(f"{version.branch} 已锁定（规则 {', '.join(sorted(SEALED_RULE_TYPES))} 已生效）")
 
 
-def verify_formal(git: Git, gh: GitHub, tag: str) -> tuple[Version, str]:
+@dataclass(frozen=True)
+class VerifiedRelease:
+    version: Version
+    sha: str
+    evidence: str
+
+
+def verify_formal(git: Git, gh: GitHub, tag: str) -> VerifiedRelease:
     """Gate of the production pipeline for a formal tag."""
     version = Version.parse(tag)
     state = git.state()
@@ -128,6 +135,7 @@ def verify_formal(git: Git, gh: GitHub, tag: str) -> tuple[Version, str]:
     latest = state.latest_rc(version)
     if latest is None or latest[1] != sha:
         raise ReleaseError(f"正式 tag {tag} 不在最新 RC 上")
-    if acceptance_evidence(gh, version, sha)[0] is None:
+    evidence, _ = acceptance_evidence(gh, version, sha)
+    if evidence is None:
         raise ReleaseError(f"{sha[:12]} 没有 {ACCEPTANCE_CONTEXT}=success 或适用的替代证据")
-    return version, sha
+    return VerifiedRelease(version, sha, evidence)

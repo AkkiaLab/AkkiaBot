@@ -16,7 +16,7 @@ from pathlib import Path
 
 from scripts.release import branches, cascade, deploy, rc, seal, window
 from scripts.release.git import Git
-from scripts.release.github import GhCli, GitHub
+from scripts.release.github import ALTERNATIVE_CONTEXT, GhCli, GitHub
 from scripts.release.schedule import Phase, current_regular, window_at
 from scripts.release.versions import ReleaseError, Version, next_regular
 
@@ -163,12 +163,17 @@ def cmd_seal(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
 
 
 def cmd_verify_formal(git: Git, gh: GitHub, args: argparse.Namespace) -> int:
-    version, sha = seal.verify_formal(git, gh, args.tag)
+    result = seal.verify_formal(git, gh, args.tag)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with Path(output).open("a", encoding="utf-8") as handle:
-            handle.write(f"sha={sha}\nversion={version}\n")
-    _summary([f"{args.tag} 可发布：{sha}（分支已封版、HEAD 一致、staging 验收通过）"])
+            handle.write(f"sha={result.sha}\nversion={result.version}\n")
+    acceptance = (
+        "替代证据通过，Telegram 未验证"
+        if result.evidence == ALTERNATIVE_CONTEXT
+        else "staging 真实 Telegram 验收通过"
+    )
+    _summary([f"{args.tag} 可发布：{result.sha}（分支已封版、HEAD 一致、{acceptance}）"])
     return 0
 
 
