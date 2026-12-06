@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Protocol
 from scripts.release.versions import ReleaseError
 
 ACCEPTANCE_CONTEXT = "staging-acceptance"
+ALTERNATIVE_CONTEXT = "staging-alternative-evidence"
 #: Ruleset whose ``include`` list holds every sealed release branch (docs/release.md §4).
 SEALED_RULESET = "releases 封版"
 #: Rule types the sealed ruleset must enforce on a branch before a formal tag is created.
@@ -80,7 +81,9 @@ class Issue:
 
 
 class GitHub(Protocol):
-    def acceptance(self, sha: str) -> str | None: ...
+    def acceptance(self, sha: str, context: str = ACCEPTANCE_CONTEXT) -> str | None: ...
+    def staging_ci_passed(self, sha: str, branch: str) -> bool: ...
+    def record_alternative_evidence(self, sha: str) -> None: ...
     def sealed_branches(self) -> set[str]: ...
     def set_sealed(self, branch: str, *, sealed: bool) -> None: ...
     def branch_rule_types(self, branch: str) -> set[str]: ...
@@ -165,12 +168,51 @@ class GhCli:
         return f"repos/{self.repo}/{path}"
 
     # ----------------------------------------------------------- statuses
-    def acceptance(self, sha: str) -> str | None:
+    def acceptance(self, sha: str, context: str = ACCEPTANCE_CONTEXT) -> str | None:
         statuses = self._api(self._r(f"commits/{sha}/statuses?per_page=100"), paginate=True)
         for status in statuses or []:  # newest first
-            if status.get("context") == ACCEPTANCE_CONTEXT:
+            if status.get("context") == context:
                 return status.get("state")
         return None
+
+    def staging_ci_passed(self, sha: str, branch: str) -> bool:
+        query = urllib.parse.urlencode(
+            {"head_sha": sha, "branch": branch, "event": "push", "per_page": 1}
+        )
+        data = self._api(self._r(f"actions/workflows/ci.yml/runs?{query}")) or {}
+        runs = data.get("workflow_runs", [])
+        if not runs:
+            return False
+        run = runs[0]
+        if (
+            run.get("head_sha") != sha
+            or run.get("head_branch") != branch
+            or run.get("event") != "push"
+            or run.get("conclusion") != "success"
+        ):
+            return False
+        pages = self._api(
+            self._r(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"),
+            paginate=True,
+        )
+        completed = {
+            job["name"]
+            for page in pages or []
+            for job in page.get("jobs", [])
+            if job.get("conclusion") == "success"
+        }
+        return {"python", "web"} <= completed
+
+    def record_alternative_evidence(self, sha: str) -> None:
+        self._api(
+            self._r(f"statuses/{sha}"),
+            method="POST",
+            body={
+                "state": "success",
+                "context": ALTERNATIVE_CONTEXT,
+                "description": "替代证据通过，Telegram 未验证",
+            },
+        )
 
     def checks_passed(self, sha: str, contexts: tuple[str, ...]) -> bool:
         pages = self._api(self._r(f"commits/{sha}/check-runs?per_page=100"), paginate=True) or []

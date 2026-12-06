@@ -243,3 +243,53 @@ def test_unconfirmed_frontend_run_keeps_the_lease(
         lease.acquire(Git(repo.dev), b, "v1.1.0-rc.1")
     with pytest.raises(ReleaseError, match="拒绝覆盖"):
         lease.check(Git(repo.dev), b)
+
+
+@pytest.mark.parametrize("blocked_at", ["ci", "smoke", None])
+def test_alternative_evidence_requires_ci_and_staging_without_telegram(
+    repo: Repo, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, blocked_at: str | None
+) -> None:
+    version = V("v1.4.0")
+    create_release(repo.git, version)
+    repo.commit(version.branch, "deploy/upgrade.sh", "#!/bin/sh\n")
+    candidate, _ = create_rc(repo.git, gh, version)
+    sha = candidate.sha
+    gh.statuses[sha] = "failure"
+    if blocked_at != "ci":
+        gh.staging_ci.add((sha, version.branch))
+    monkeypatch.setattr(deploy, "template_environment", lambda: {})
+    monkeypatch.setattr(
+        deploy, "http_ok", lambda url: blocked_at != "smoke" or not url.endswith("/captcha")
+    )
+    monkeypatch.setattr(deploy, "fetch_json", lambda url: {"sha": sha})
+
+    def host(
+        args: list[str], stdin: str | None, env: dict[str, str] | None
+    ) -> subprocess.CompletedProcess[str]:
+        if "docker compose config --quiet" in args[-1]:
+            assert lease.check(repo.git, sha).sha == sha
+            return subprocess.CompletedProcess(args, 0, f"image:{sha}\n", "")
+        return subprocess.CompletedProcess(args, 0, sha if stdin is None else "", "")
+
+    def run() -> deploy.StagingResult:
+        return deploy.release_staging(
+            repo.git,
+            gh,
+            example_target("staging"),
+            candidate.tag,
+            scenarios=None,
+            accept=False,
+            alternative=True,
+            run=host,
+            accept_run=lambda _: pytest.fail("真实 Telegram 验收被执行"),
+        )
+
+    if blocked_at:
+        with pytest.raises(ReleaseError, match="push CI" if blocked_at == "ci" else "冒烟失败"):
+            run()
+        assert not gh.alternative_statuses
+    else:
+        assert run().code == 0
+        assert gh.alternative_statuses == {sha: "success"}
+    assert gh.statuses[sha] == "failure"
+    assert lease.read_lease(repo.git) is None
