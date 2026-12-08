@@ -110,6 +110,13 @@ class Group:
         assert update.message is not None
         return update.message.to_dict()
 
+    async def say_emoji(
+        self, user_id: int, *parts: str | tuple[str, str], caption: bool = False, **fields: Any
+    ) -> dict[str, Any]:
+        """A message with custom emoji (see :func:`with_custom_emoji`)."""
+        content = with_custom_emoji(*parts, caption=caption)
+        return await self.say(user_id, content.pop("text", None), **content, **fields)
+
     async def process(self, update: Any) -> None:
         await self.runtime.application.process_update(update)
         await self.runtime.deps.background.drain()
@@ -179,7 +186,7 @@ async def test_new_member_spam_is_removed(
         assert row.spam_verdict is not None
         assert row.spam_verdict["is_spam"] is True
         assert row.spam_verdict["category"] == "gambling"
-        assert row.spam_verdict["prompt_version"] == "antispam-v1"
+        assert row.spam_verdict["prompt_version"] == "antispam-v2"
         member = await ChatMemberRepository(session).get(CHAT, SPAMMER_ID)
         assert member is not None
         assert member.restriction is Restriction.SPAM_MUTE
@@ -188,7 +195,7 @@ async def test_new_member_spam_is_removed(
     assert verdicts("removed", "spam") == removed + 1
     # Every classification is traced (Langfuse): the ham message and the spam one.
     assert len(tracer.generations) == 2
-    assert tracer.generations[-1]["start"]["prompt_version"] == "antispam-v1"
+    assert tracer.generations[-1]["start"]["prompt_version"] == "antispam-v2"
     assert tracer.generations[-1]["end"]["usage"].total_tokens == 128
 
 
@@ -663,3 +670,251 @@ async def test_report_without_bio_is_still_judged(
     await _report(group, MEMBER_ID, target)
     assert llm.last()["messages"][1]["content"] == "发送者名字: Spam*Bot\n消息内容: buy now"
     assert len(api.calls_to("editMessageText")) == 1
+
+
+# --------------------------------------------------------------- custom emoji
+
+LETTERS = "🅰🅱🅲🅳🅴🅵🅶🅷"  # placeholders; the pictures come from the sticker sets
+#: custom_emoji_id -> sticker set (synthetic ids and sets)
+EMOJI_SETS = {f"5000{i}": "fixture_letters_font" for i in range(6)} | {
+    "60001": "fixture_cats",
+    "60002": None,  # a custom emoji outside any set
+}
+SET_TITLES = {"fixture_letters_font": "Fixture Letters Font", "fixture_cats": "Fixture Cats"}
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def with_custom_emoji(*parts: str | tuple[str, str], caption: bool = False) -> dict[str, Any]:
+    """Message fields for ``parts``: plain text, or ``(placeholder, custom_emoji_id)``."""
+    text, entities = "", []
+    for part in parts:
+        if isinstance(part, tuple):
+            placeholder, emoji_id = part
+            entities.append(
+                {
+                    "type": "custom_emoji",
+                    "offset": _utf16_len(text),
+                    "length": _utf16_len(placeholder),
+                    "custom_emoji_id": emoji_id,
+                }
+            )
+            text += placeholder
+        else:
+            text += part
+    if caption:
+        return {"caption": text, "caption_entities": entities}
+    return {"text": text, "entities": entities}
+
+
+def letters(count: int) -> list[tuple[str, str]]:
+    return [(LETTERS[i % len(LETTERS)], f"5000{i % 6}") for i in range(count)]
+
+
+def _sticker(emoji_id: str) -> dict[str, Any]:
+    sticker: dict[str, Any] = {
+        "file_id": f"file-{emoji_id}",
+        "file_unique_id": f"unique-{emoji_id}",
+        "type": "custom_emoji",
+        "width": 100,
+        "height": 100,
+        "is_animated": False,
+        "is_video": False,
+        "emoji": "🔤",
+        "custom_emoji_id": emoji_id,
+    }
+    if EMOJI_SETS[emoji_id]:
+        sticker["set_name"] = EMOJI_SETS[emoji_id]
+    return sticker
+
+
+@pytest.fixture
+def sticker_api(api: FakeBotApi) -> FakeBotApi:
+    def stickers(params: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = params["custom_emoji_ids"]
+        ids = json.loads(raw) if isinstance(raw, str) else raw
+        return [_sticker(i) for i in ids if i in EMOJI_SETS]
+
+    def sticker_set(params: dict[str, Any]) -> dict[str, Any]:
+        name = params["name"]
+        return {
+            "name": name,
+            "title": SET_TITLES[name],
+            "sticker_type": "custom_emoji",
+            "stickers": [],
+        }
+
+    api.respond("getCustomEmojiStickers", stickers)
+    api.respond("getStickerSet", sticker_set)
+    return api
+
+
+def emoji_checks(result: str, source: str = "message") -> float:
+    return metric_value("akkiabot_antispam_custom_emoji_checks_total", source=source, result=result)
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_spam_gets_the_sticker_sets(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    """The LLM sees which sets the emoji come from, not only the placeholders."""
+    await group.enable()
+    sticker_api.clear()
+    resolved = emoji_checks("resolved")
+    llm.queue(verdict_json(True, "ad"))
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6), ("😺", "60001"), " ", ("✨", "60002"))
+
+    assert llm.last()["messages"][1]["content"] == (
+        "自定义表情: 8 个，占可见字符 100%\n"
+        "表情包: 「Fixture Letters Font」(fixture_letters_font) 6 个；"
+        "「Fixture Cats」(fixture_cats) 1 个\n"
+        f"消息内容: {spam['text']}"
+    )
+    assert len(sticker_api.calls_to("getCustomEmojiStickers")) == 1
+    assert sorted(p["name"] for p in sticker_api.calls_to("getStickerSet")) == [
+        "fixture_cats",
+        "fixture_letters_font",
+    ]
+    assert spam["message_id"] in deleted_ids(sticker_api)
+    assert len(sticker_api.calls_to("restrictChatMember")) == 1
+    assert emoji_checks("resolved") == resolved + 1
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_lookups_are_cached(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    await group.say_emoji(SPAMMER_ID, *letters(6))  # ham by default
+    sticker_api.clear()
+
+    await group.say_emoji(SPAMMER_ID, *letters(7))
+
+    assert "Fixture Letters Font" in llm.last()["messages"][1]["content"]
+    assert sticker_api.calls_to("getCustomEmojiStickers") == []
+    assert sticker_api.calls_to("getStickerSet") == []
+
+
+@pytest.mark.usefixtures("members")
+async def test_few_custom_emoji_keep_the_plain_input(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    below = emoji_checks("below_threshold")
+    # Enough emoji but mostly text, then mostly emoji but too few.
+    mixed = await group.say_emoji(SPAMMER_ID, "今天的发布会真不错，大家辛苦了", *letters(5))
+    assert llm.last()["messages"][1]["content"] == mixed["text"]
+    few = await group.say_emoji(SPAMMER_ID, *letters(4))
+    assert llm.last()["messages"][1]["content"] == few["text"]
+    assert sticker_api.calls_to("getCustomEmojiStickers") == []
+    assert emoji_checks("below_threshold") == below + 2
+
+
+@pytest.mark.usefixtures("members")
+@pytest.mark.parametrize(
+    ("status", "description"),
+    [(400, "Bad Request: STICKER_ID_INVALID"), (429, "Too Many Requests: retry after 5")],
+)
+async def test_custom_emoji_lookup_failure_fails_open(
+    api: FakeBotApi, llm: FakeLlm, group: Group, status: int, description: str
+) -> None:
+    await group.enable()
+    failed = emoji_checks("lookup_failed")
+    errors = metric_value("akkiabot_telegram_api_errors_total", method="getCustomEmojiStickers")
+    api.fail("getCustomEmojiStickers", description, status=status)
+    llm.queue(verdict_json(True))
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6))
+
+    assert llm.last()["messages"][1]["content"] == (
+        f"自定义表情: 6 个，占可见字符 100%\n表情包: 未能查询\n消息内容: {spam['text']}"
+    )
+    assert len(api.calls_to("restrictChatMember")) == 1  # the verdict still applies
+    assert emoji_checks("lookup_failed") == failed + 1
+    assert (
+        metric_value("akkiabot_telegram_api_errors_total", method="getCustomEmojiStickers")
+        == errors + 1
+    )
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_lookup_without_result_is_unresolved(
+    api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    """Telegram answering with no sticker is reported as a failed lookup."""
+    await group.enable()
+    failed, resolved = emoji_checks("lookup_failed"), emoji_checks("resolved")
+    api.respond("getCustomEmojiStickers", lambda _params: [])
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6))
+
+    assert llm.last()["messages"][1]["content"] == (
+        f"自定义表情: 6 个，占可见字符 100%\n表情包: 未能查询\n消息内容: {spam['text']}"
+    )
+    assert api.calls_to("getStickerSet") == []
+    assert emoji_checks("lookup_failed") == failed + 1
+    assert emoji_checks("resolved") == resolved
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_set_title_failure_keeps_the_short_name(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    sticker_api.fail("getStickerSet", "Bad Request: STICKERSET_INVALID")
+    resolved = emoji_checks("resolved")
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6))
+
+    assert llm.last()["messages"][1]["content"] == (
+        "自定义表情: 6 个，占可见字符 100%\n"
+        f"表情包: (fixture_letters_font) 6 个\n消息内容: {spam['text']}"
+    )
+    assert emoji_checks("resolved") == resolved + 1
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_in_a_caption(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    photo = [{"file_id": "p", "file_unique_id": "p", "width": 1, "height": 1}]
+    await group.say_emoji(SPAMMER_ID, *letters(6), caption=True, photo=photo)
+    assert llm.last()["messages"][1]["content"].startswith("自定义表情: 6 个")
+
+
+@pytest.mark.usefixtures("members")
+async def test_exempt_members_cost_no_lookup(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    for _ in range(3):
+        await group.say(MEMBER_ID, "hello")
+    requests = len(llm.requests)
+    sticker_api.clear()
+    await group.say_emoji(MEMBER_ID, *letters(8))
+    assert len(llm.requests) == requests
+    assert sticker_api.calls_to("getCustomEmojiStickers") == []
+
+
+@pytest.mark.usefixtures("members", "profiles")
+async def test_member_report_includes_the_sticker_sets(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    target = await group.say_emoji(SPAMMER_ID, *letters(6))
+    reported = emoji_checks("resolved", "report")
+    llm.queue(verdict_json(True, "ad"))
+
+    await _report(group, MEMBER_ID, target)
+
+    assert llm.last()["messages"][1]["content"] == (
+        "发送者名字: Spam*Bot\n发送者简介: 日结兼职，私聊\n"
+        "自定义表情: 6 个，占可见字符 100%\n"
+        "表情包: 「Fixture Letters Font」(fixture_letters_font) 6 个\n"
+        f"消息内容: {target['text']}"
+    )
+    assert [int(c["user_id"]) for c in sticker_api.calls_to("banChatMember")] == [SPAMMER_ID]
+    assert emoji_checks("resolved", "report") == reported + 1

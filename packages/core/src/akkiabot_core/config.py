@@ -159,6 +159,13 @@ class AntispamSettings(_Group):
     report_rate_limit: int = Field(default=3, gt=0)
     """``/spam`` reports by ordinary members allowed per user within ``report_rate_window``."""
     report_rate_window: int = Field(default=300, gt=0)
+    custom_emoji_min_count: int = Field(default=5, ge=1)
+    """Messages with at least this many custom emoji (and ``custom_emoji_min_ratio``)
+    get their sticker sets looked up and passed to the classifier."""
+    custom_emoji_min_ratio: float = Field(default=0.5, ge=0, le=1)
+    """Minimum share of the visible characters covered by custom emoji."""
+    custom_emoji_cache_ttl: int = Field(default=7 * 24 * 3600, gt=0)
+    """Seconds custom emoji → sticker set and set titles stay cached."""
 
 
 class LangfuseSettings(_Group):

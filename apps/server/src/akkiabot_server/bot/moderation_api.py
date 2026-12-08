@@ -13,6 +13,7 @@ from telegram.error import RetryAfter, TelegramError
 from telegram.warnings import PTBDeprecationWarning
 
 from akkiabot_server.services.antispam_guard import AdminInfo
+from akkiabot_server.services.custom_emoji import CustomEmojiSticker
 from akkiabot_server.services.moderation import (
     MemberInfo,
     MemberRole,
@@ -138,3 +139,18 @@ class PtbAntiSpamApi(PtbModerationApi):
         except TelegramError as exc:
             raise ModerationApiError(str(exc)) from exc
         return [AdminInfo(m.user.id, m.user.full_name, m.user.is_bot) for m in members]
+
+    async def get_custom_emoji_stickers(
+        self, custom_emoji_ids: Sequence[str]
+    ) -> Sequence[CustomEmojiSticker]:
+        with translate_errors():
+            stickers = await self._bot.get_custom_emoji_stickers(list(custom_emoji_ids))
+        return [
+            CustomEmojiSticker(s.custom_emoji_id, s.set_name)
+            for s in stickers
+            if s.custom_emoji_id is not None
+        ]
+
+    async def get_sticker_set_title(self, name: str) -> str:
+        with translate_errors():
+            return (await self._bot.get_sticker_set(name)).title
