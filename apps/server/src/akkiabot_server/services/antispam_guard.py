@@ -35,6 +35,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -164,6 +165,8 @@ class SpamReport:
     """The bot's "report received" message, edited with the result."""
     bot_id: int
     custom_emoji: CustomEmojiStats | None = None
+    sent_at: datetime | None = None
+    """When the reported message was sent (its ``message_log`` row may be missing)."""
 
 
 class ReportAction(StrEnum):
@@ -396,11 +399,26 @@ class AntiSpamGuard:
         *,
         text: str | None,
         custom_emoji: dict[str, Any] | None = None,
+        report: SpamReport | None = None,
     ) -> None:
-        """Store the verdict; the text only for hits, the custom emoji when given."""
+        """Store the verdict; the text only for hits, the custom emoji when given.
+
+        For a ``report`` the row is created first when missing (a message sent
+        before the bot joined, or never seen), dated with the reported message
+        so the usual retention applies.
+        """
         data = verdict.model_dump(mode="json") if verdict is not None else None
+        if data is None and text is None and custom_emoji is None:
+            return
         async with session_scope(self._session_factory) as session:
             repo = MessageLogRepository(session)
+            if report is not None:
+                await repo.add(
+                    chat_id,
+                    message_id,
+                    user_id=report.target_id,
+                    created_at=report.sent_at,
+                )
             if data is not None and text is not None:
                 await repo.mark_spam(
                     chat_id, message_id, verdict=data, text=text, custom_emoji=custom_emoji
@@ -467,6 +485,7 @@ class AntiSpamGuard:
             verdict,
             text=report.text,
             custom_emoji=await self._emoji_record(report.custom_emoji),
+            report=report,
         )
         target = target_mention(report.target_name, report.target_id)
         try:
@@ -508,6 +527,7 @@ class AntiSpamGuard:
             verdict if verdict is not None and not verdict.failed else None,
             text=None,
             custom_emoji=await self._emoji_record(report.custom_emoji),
+            report=report,
         )
         try:
             admins = [a for a in await api.list_admins(report.chat_id) if not a.is_bot]

@@ -1059,3 +1059,33 @@ async def test_reported_custom_emoji_are_kept_when_the_llm_fails(
     assert (row.text, row.spam_verdict) == (None, None)
     assert row.custom_emoji is not None
     assert [e["custom_emoji_id"] for e in row.custom_emoji["entities"]] == ["50000", "50001"]
+
+
+@pytest.mark.usefixtures("members", "profiles")
+@pytest.mark.parametrize("is_spam", [False, True])
+async def test_reported_message_without_a_log_row_is_still_recorded(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group, is_spam: bool
+) -> None:
+    """A reported message the bot never logged (e.g. sent before it joined)."""
+    update = group.updates.message(
+        chat=group.chat, from_user=group.user(SPAMMER_ID), **with_custom_emoji(*letters(3))
+    )
+    assert update.message is not None
+    target = update.message.to_dict()  # never processed: no message_log row
+    async with session_scope(runtime.session_factory) as session:
+        assert await MessageLogRepository(session).get(CHAT, target["message_id"]) is None
+    llm.queue(verdict_json(is_spam))
+
+    await _report(group, MEMBER_ID, target)
+
+    row = await _logged(runtime, target)  # still there after the ban's purge
+    assert row.user_id == SPAMMER_ID
+    assert row.created_at == update.message.date  # the usual retention applies
+    assert row.spam_verdict is not None
+    assert row.text == (target["text"] if is_spam else None)
+    assert row.custom_emoji is not None
+    assert [e["custom_emoji_id"] for e in row.custom_emoji["entities"]] == [
+        "50000",
+        "50001",
+        "50002",
+    ]
