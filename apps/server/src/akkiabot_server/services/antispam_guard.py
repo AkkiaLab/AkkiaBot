@@ -14,7 +14,10 @@ placeholder emoji (see :mod:`akkiabot_server.services.custom_emoji`).
 Members with more than ``exempt_message_count`` recorded messages are exempt
 (3 by default); administrators are never acted upon. Every verdict is
 stored in ``message_log.spam_verdict`` (the text only for hits, for auditing)
-and counted in ``antispam_verdict_total{verdict,action}``.
+and counted in ``antispam_verdict_total{verdict,action}``. Spam hits and
+member reports that contain custom emoji also keep their entities and sticker
+sets in ``message_log.custom_emoji`` (from the lookup cache, no extra Bot API
+call) for backtesting the custom emoji thresholds.
 
 ``/spam`` reports by ordinary members are judged by the LLM with the
 reported user's name and bio: spam → ban, otherwise all administrators are
@@ -33,7 +36,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -311,7 +314,13 @@ class AntiSpamGuard:
             await self._record(message.chat_id, message.message_id, verdict, text=None)
             return GuardOutcome(GuardAction.NONE, verdict)
         # Keep the evidence before anything is deleted.
-        await self._record(message.chat_id, message.message_id, verdict, text=message.text)
+        await self._record(
+            message.chat_id,
+            message.message_id,
+            verdict,
+            text=message.text,
+            custom_emoji=await self._emoji_record(message.custom_emoji),
+        )
         try:
             sender = await api.get_member(message.chat_id, message.sender_id)
         except (ModerationApiError, RateLimitedError):
@@ -380,15 +389,33 @@ class AntiSpamGuard:
         await self._try("deleteMessages", api.delete_messages(chat_id, [message_id]))
 
     async def _record(
-        self, chat_id: int, message_id: int, verdict: SpamVerdict, *, text: str | None
+        self,
+        chat_id: int,
+        message_id: int,
+        verdict: SpamVerdict | None,
+        *,
+        text: str | None,
+        custom_emoji: dict[str, Any] | None = None,
     ) -> None:
-        data = verdict.model_dump(mode="json")
+        """Store the verdict; the text only for hits, the custom emoji when given."""
+        data = verdict.model_dump(mode="json") if verdict is not None else None
         async with session_scope(self._session_factory) as session:
             repo = MessageLogRepository(session)
-            if text is None:
+            if data is not None and text is not None:
+                await repo.mark_spam(
+                    chat_id, message_id, verdict=data, text=text, custom_emoji=custom_emoji
+                )
+                return
+            if data is not None:
                 await repo.record_verdict(chat_id, message_id, verdict=data)
-            else:
-                await repo.mark_spam(chat_id, message_id, verdict=data, text=text)
+            if custom_emoji is not None:
+                await repo.record_custom_emoji(chat_id, message_id, custom_emoji)
+
+    async def _emoji_record(self, stats: CustomEmojiStats | None) -> dict[str, Any] | None:
+        """The ``message_log.custom_emoji`` document (cache only, no Bot API call)."""
+        if stats is None:
+            return None
+        return await self._custom_emoji.snapshot(stats)
 
     @staticmethod
     async def _try(method: str, call: Awaitable[None]) -> bool:
@@ -434,7 +461,13 @@ class AntiSpamGuard:
     async def _ban_reported(
         self, api: AntiSpamApi, report: SpamReport, verdict: SpamVerdict
     ) -> ReportOutcome:
-        await self._record(report.chat_id, report.message_id, verdict, text=report.text)
+        await self._record(
+            report.chat_id,
+            report.message_id,
+            verdict,
+            text=report.text,
+            custom_emoji=await self._emoji_record(report.custom_emoji),
+        )
         target = target_mention(report.target_name, report.target_id)
         try:
             result = await self._moderation.ban(
@@ -467,8 +500,15 @@ class AntiSpamGuard:
     async def _escalate(
         self, api: AntiSpamApi, report: SpamReport, verdict: SpamVerdict | None
     ) -> ReportOutcome:
-        if verdict is not None and not verdict.failed:
-            await self._record(report.chat_id, report.message_id, verdict, text=None)
+        # Reports the LLM did not confirm are what backtests need most: keep
+        # their custom emoji (never the text), whatever the verdict.
+        await self._record(
+            report.chat_id,
+            report.message_id,
+            verdict if verdict is not None and not verdict.failed else None,
+            text=None,
+            custom_emoji=await self._emoji_record(report.custom_emoji),
+        )
         try:
             admins = [a for a in await api.list_admins(report.chat_id) if not a.is_bot]
         except (ModerationApiError, RateLimitedError):
