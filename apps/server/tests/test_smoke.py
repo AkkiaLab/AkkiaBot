@@ -55,7 +55,7 @@ def test_migrate_command(
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
         version = conn.execute("SELECT version_num FROM alembic_version").fetchone()
     assert {"chat", "chat_member", "message_log", "captcha_challenge"} <= tables
-    assert version == ("0001",)
+    assert version == ("0002",)
     assert '"message": "migrations complete"' in capsys.readouterr().out
 
 

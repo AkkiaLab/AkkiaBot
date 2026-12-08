@@ -15,7 +15,11 @@ from akkiabot_server.bot.deps import BotDeps, get_deps
 from akkiabot_server.bot.moderation_api import PtbAntiSpamApi
 from akkiabot_server.bot.types import Context
 from akkiabot_server.services.antispam_guard import AntiSpamApi, GroupMessage
-from akkiabot_server.services.custom_emoji import CustomEmojiStats, custom_emoji_stats
+from akkiabot_server.services.custom_emoji import (
+    CustomEmojiEntity,
+    CustomEmojiStats,
+    custom_emoji_stats,
+)
 
 
 def message_custom_emoji(message: Message) -> CustomEmojiStats | None:
@@ -27,8 +31,13 @@ def message_custom_emoji(message: Message) -> CustomEmojiStats | None:
         entities = message.parse_caption_entities([MessageEntity.CUSTOM_EMOJI])
     else:
         return None
-    spans = [(part, e.custom_emoji_id) for e, part in entities.items() if e.custom_emoji_id]
-    return custom_emoji_stats(text, spans)
+    spans: list[tuple[str, str]] = []
+    raw: list[CustomEmojiEntity] = []
+    for entity, part in entities.items():
+        if entity.custom_emoji_id:
+            spans.append((part, entity.custom_emoji_id))
+            raw.append(CustomEmojiEntity(entity.offset, entity.length, entity.custom_emoji_id))
+    return custom_emoji_stats(text, spans, raw)
 
 
 @track_handler("antispam_guard")

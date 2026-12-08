@@ -16,7 +16,13 @@ from openai.resources.chat.completions import AsyncCompletions
 from akkiabot_antispam.testing import FakeLlm, RecordingTracer, completion, error, verdict_json
 from akkiabot_core.cache import MemoryCache
 from akkiabot_core.config import ObservabilitySettings
-from akkiabot_core.db import ChatMemberRepository, MessageLogRepository, Restriction, session_scope
+from akkiabot_core.db import (
+    ChatMemberRepository,
+    MessageLog,
+    MessageLogRepository,
+    Restriction,
+    session_scope,
+)
 from akkiabot_core.db.migrate import upgrade_engine
 from akkiabot_core.observability import init_sentry
 from akkiabot_core.observability import sentry as core_sentry
@@ -918,3 +924,187 @@ async def test_member_report_includes_the_sticker_sets(
     )
     assert [int(c["user_id"]) for c in sticker_api.calls_to("banChatMember")] == [SPAMMER_ID]
     assert emoji_checks("resolved", "report") == reported + 1
+
+
+# ------------------------------------------------- custom emoji audit record
+
+
+async def _logged(runtime: Runtime, message: dict[str, Any]) -> MessageLog:
+    async with session_scope(runtime.session_factory) as session:
+        row = await MessageLogRepository(session).get(CHAT, message["message_id"])
+    assert row is not None
+    return row
+
+
+def _entity(offset: int, emoji_id: str, set_name: str | None) -> dict[str, Any]:
+    return {
+        "type": "custom_emoji",
+        "offset": offset,
+        "length": 2,
+        "custom_emoji_id": emoji_id,
+        "set_name": set_name,
+    }
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_hit_keeps_entities_and_sets(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    sticker_api.clear()
+    llm.queue(verdict_json(True, "ad"))
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(2), ("😺", "60001"), " ", ("✨", "60002"))
+    # Not enough custom emoji for a lookup: nothing is known about the sets yet.
+    assert sticker_api.calls_to("getCustomEmojiStickers") == []
+    row = await _logged(runtime, spam)
+    assert row.text == spam["text"]
+    assert row.custom_emoji == {
+        "version": 1,
+        "count": 4,
+        "ratio": 1.0,
+        "entities": [
+            _entity(0, "50000", None),
+            _entity(2, "50001", None),
+            _entity(4, "60001", None),
+            # The space before it is one UTF-16 code unit.
+            {**_entity(7, "60002", None), "length": 1},
+        ],
+        "sets": [],
+    }
+
+    llm.queue(verdict_json(True, "ad"))
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6), ("😺", "60001"), " ", ("✨", "60002"))
+
+    # The record reuses the lookup made for the LLM: no extra Bot API call.
+    assert len(sticker_api.calls_to("getCustomEmojiStickers")) == 1
+    assert len(sticker_api.calls_to("getStickerSet")) == 2
+    row = await _logged(runtime, spam)
+    assert row.text == spam["text"]
+    assert row.custom_emoji is not None
+    assert row.custom_emoji["count"] == 8
+    assert [(e["custom_emoji_id"], e["set_name"]) for e in row.custom_emoji["entities"]] == [
+        *[(f"5000{i}", "fixture_letters_font") for i in range(6)],
+        ("60001", "fixture_cats"),
+        ("60002", ""),  # confirmed to belong to no set
+    ]
+    assert row.custom_emoji["sets"] == [
+        {"name": "fixture_letters_font", "title": "Fixture Letters Font", "count": 6},
+        {"name": "fixture_cats", "title": "Fixture Cats", "count": 1},
+    ]
+
+
+@pytest.mark.usefixtures("members")
+async def test_messages_without_a_hit_or_custom_emoji_store_no_record(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    ham = await group.say_emoji(SPAMMER_ID, *letters(6))  # ham by default
+    row = await _logged(runtime, ham)
+    assert (row.text, row.custom_emoji) == (None, None)
+
+    llm.queue(verdict_json(True, "ad"))
+    plain = await group.say(SPAMMER_ID, "看我主页日入2W")
+    row = await _logged(runtime, plain)
+    assert (row.text, row.custom_emoji) == ("看我主页日入2W", None)
+
+
+@pytest.mark.usefixtures("members", "profiles")
+async def test_reported_custom_emoji_are_kept_whatever_the_verdict(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    # Banned after the report: text and custom emoji, sets from the lookup.
+    target = await group.say_emoji(SPAMMER_ID, *letters(6))
+    sticker_api.clear()
+    llm.queue(verdict_json(True, "ad"))
+    await _report(group, MEMBER_ID, target)
+    assert len(sticker_api.calls_to("getCustomEmojiStickers")) == 1
+    assert len(sticker_api.calls_to("getStickerSet")) == 1
+    row = await _logged(runtime, target)  # survives the purge after the ban
+    assert row.text == target["text"]
+    assert row.custom_emoji is not None
+    assert row.custom_emoji["sets"] == [
+        {"name": "fixture_letters_font", "title": "Fixture Letters Font", "count": 6}
+    ]
+
+    # Not confirmed by the LLM: the custom emoji are kept, the text is not.
+    target = await group.say_emoji(MEMBER_ID, "看这个", *letters(2), ("😺", "60001"))
+    sticker_api.clear()
+    llm.queue(verdict_json(False))
+    await _report(group, SPAMMER_ID, target)
+    assert sticker_api.calls_to("getCustomEmojiStickers") == []  # below the threshold
+    assert sticker_api.calls_to("getStickerSet") == []
+    row = await _logged(runtime, target)
+    assert row.text is None
+    assert row.spam_verdict is not None
+    assert row.custom_emoji is not None
+    assert row.custom_emoji["entities"] == [
+        _entity(3, "50000", "fixture_letters_font"),  # cached by the earlier lookup
+        _entity(5, "50001", "fixture_letters_font"),
+        _entity(7, "60001", None),
+    ]
+    assert row.custom_emoji["sets"] == [
+        {"name": "fixture_letters_font", "title": "Fixture Letters Font", "count": 2}
+    ]
+
+
+@pytest.mark.usefixtures("members", "profiles")
+async def test_reported_custom_emoji_are_kept_when_the_llm_fails(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    target = await group.say_emoji(SPAMMER_ID, *letters(2))
+    llm.queue(error(500, "upstream down"))
+    await _report(group, MEMBER_ID, target)
+    row = await _logged(runtime, target)
+    assert (row.text, row.spam_verdict) == (None, None)
+    assert row.custom_emoji is not None
+    assert [e["custom_emoji_id"] for e in row.custom_emoji["entities"]] == ["50000", "50001"]
+
+
+@pytest.mark.usefixtures("members", "profiles")
+@pytest.mark.parametrize("is_spam", [False, True])
+async def test_reported_message_without_a_log_row_is_still_recorded(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group, is_spam: bool
+) -> None:
+    """A reported message the bot never logged (e.g. sent before it joined)."""
+    update = group.updates.message(
+        chat=group.chat, from_user=group.user(SPAMMER_ID), **with_custom_emoji(*letters(3))
+    )
+    assert update.message is not None
+    target = update.message.to_dict()  # never processed: no message_log row
+    async with session_scope(runtime.session_factory) as session:
+        assert await MessageLogRepository(session).get(CHAT, target["message_id"]) is None
+    llm.queue(verdict_json(is_spam))
+
+    await _report(group, MEMBER_ID, target)
+
+    row = await _logged(runtime, target)  # still there after the ban's purge
+    assert row.user_id == SPAMMER_ID
+    assert row.created_at == update.message.date  # the usual retention applies
+    assert row.spam_verdict is not None
+    assert row.text == (target["text"] if is_spam else None)
+    assert row.custom_emoji is not None
+    assert [e["custom_emoji_id"] for e in row.custom_emoji["entities"]] == [
+        "50000",
+        "50001",
+        "50002",
+    ]
+
+
+@pytest.mark.usefixtures("members", "profiles")
+@pytest.mark.parametrize("is_spam", [False, True])
+async def test_reported_plain_text_without_a_log_row_stays_unrecorded(
+    runtime: Runtime, llm: FakeLlm, group: Group, is_spam: bool
+) -> None:
+    """Without custom emoji a missing row is not created (behaviour unchanged)."""
+    update = group.updates.message(
+        "看我主页日入2W", chat=group.chat, from_user=group.user(SPAMMER_ID)
+    )
+    assert update.message is not None
+    target = update.message.to_dict()  # never processed: no message_log row
+    llm.queue(verdict_json(is_spam))
+
+    await _report(group, MEMBER_ID, target)
+
+    async with session_scope(runtime.session_factory) as session:
+        assert await MessageLogRepository(session).get(CHAT, target["message_id"]) is None

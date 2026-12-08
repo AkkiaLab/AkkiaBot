@@ -76,6 +76,7 @@ async def spam_command(update: Update, context: Context) -> str | None:
         status_message_id=status.message_id,
         bot_id=context.bot.id,
         custom_emoji=message_custom_emoji(target_message),
+        sent_at=target_message.date,
     )
     deps.background.spawn(
         _run(deps, PtbAntiSpamApi(context.bot), report),

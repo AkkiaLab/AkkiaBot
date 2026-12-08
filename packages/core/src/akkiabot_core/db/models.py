@@ -112,6 +112,10 @@ class MessageLog(Base):
     spam_verdict: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON)
     text: Mapped[str | None] = mapped_column(Text)
     """Only stored for messages flagged as spam (audit)."""
+    custom_emoji: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON)
+    """Custom emoji entities and their sticker sets, for backtesting the antispam
+    thresholds. Only stored for spam hits and member ``/spam`` reports that
+    contain custom emoji; kept (like ``text``) until the retention cleanup."""
 
 
 class CaptchaChallenge(Base):
