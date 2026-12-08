@@ -112,6 +112,8 @@ flowchart LR
 | `ANTISPAM_PURGE_DELAY` | `5` | 判定为垃圾后，等待多少秒再删除该成员已记录的历史消息。 |
 | `ANTISPAM_NOTICE_TTL` | `60` | “已删除垃圾消息”提示在多少秒后自动删除。 |
 | `ANTISPAM_REPORT_RATE_LIMIT`、`ANTISPAM_REPORT_RATE_WINDOW` | `3`、`300` | 普通成员在 `ANTISPAM_REPORT_RATE_WINDOW` 秒内最多发起 `ANTISPAM_REPORT_RATE_LIMIT` 次 `/spam` 举报。 |
+| `ANTISPAM_CUSTOM_EMOJI_MIN_COUNT`、`ANTISPAM_CUSTOM_EMOJI_MIN_RATIO` | `5`、`0.5` | 消息中自定义表情不少于 `MIN_COUNT` 个、且占可见字符（不含空白）的比例不低于 `MIN_RATIO` 时，查询这些表情所属的表情包，连同数量和占比一起交给 LLM。低于阈值的消息照旧只送文本。 |
+| `ANTISPAM_CUSTOM_EMOJI_CACHE_TTL` | `604800` | 自定义表情所属表情包、表情包标题的缓存秒数（默认 7 天；两者几乎不变，缓存命中时不调用 Bot API）。 |
 | `LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY` | 空 | Langfuse LLM 调用追踪；两个都设置时才启用。 |
 | `LANGFUSE_HOST` | 空 | Langfuse 地址；为空时使用 Langfuse Cloud（EU）。 |
 | `WHOIS_IPINFO_TOKEN` | 空 | ipinfo token；为空时 `/ip` 只使用 ip-api。 |

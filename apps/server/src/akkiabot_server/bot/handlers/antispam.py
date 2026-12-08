@@ -8,13 +8,27 @@ from __future__ import annotations
 
 import contextlib
 
-from telegram import Update
+from telegram import Message, MessageEntity, Update
 
 from akkiabot_core.observability import track_handler
 from akkiabot_server.bot.deps import BotDeps, get_deps
 from akkiabot_server.bot.moderation_api import PtbAntiSpamApi
 from akkiabot_server.bot.types import Context
 from akkiabot_server.services.antispam_guard import AntiSpamApi, GroupMessage
+from akkiabot_server.services.custom_emoji import CustomEmojiStats, custom_emoji_stats
+
+
+def message_custom_emoji(message: Message) -> CustomEmojiStats | None:
+    """Custom emoji of the text, or of the caption for media messages."""
+    if message.text is not None:
+        text, entities = message.text, message.parse_entities([MessageEntity.CUSTOM_EMOJI])
+    elif message.caption is not None:
+        text = message.caption
+        entities = message.parse_caption_entities([MessageEntity.CUSTOM_EMOJI])
+    else:
+        return None
+    spans = [(part, e.custom_emoji_id) for e, part in entities.items() if e.custom_emoji_id]
+    return custom_emoji_stats(text, spans)
 
 
 @track_handler("antispam_guard")
@@ -49,6 +63,7 @@ async def check_group_message(update: Update, context: Context) -> None:
         sender_id=sender.id,
         sender_name=sender.full_name,
         text=text,
+        custom_emoji=message_custom_emoji(message),
     )
     deps.background.spawn(
         _run(deps, PtbAntiSpamApi(context.bot), candidate),

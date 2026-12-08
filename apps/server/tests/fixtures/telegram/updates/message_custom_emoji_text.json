@@ -1,0 +1,45 @@
+{
+  "source": "documented",
+  "reference": "https://core.telegram.org/bots/api#messageentity",
+  "note": "Group text message made of custom emoji: the text holds placeholder emoji, the pictures are referenced by custom_emoji entities (offsets and lengths in UTF-16 code units; the placeholders here are outside the BMP, so each takes 2 units). Custom emoji ids are synthetic.",
+  "unparsed_fields": [],
+  "payload": {
+    "update_id": 900000103,
+    "message": {
+      "message_id": 503,
+      "from": {
+        "id": 10001,
+        "is_bot": false,
+        "first_name": "Alice",
+        "is_premium": true
+      },
+      "chat": {
+        "id": -1001000000001,
+        "title": "Fixture Group",
+        "type": "supergroup"
+      },
+      "date": 1767225600,
+      "text": "🅰🅱 🅲 hi",
+      "entities": [
+        {
+          "type": "custom_emoji",
+          "offset": 0,
+          "length": 2,
+          "custom_emoji_id": "5000000000000000001"
+        },
+        {
+          "type": "custom_emoji",
+          "offset": 2,
+          "length": 2,
+          "custom_emoji_id": "5000000000000000002"
+        },
+        {
+          "type": "custom_emoji",
+          "offset": 5,
+          "length": 2,
+          "custom_emoji_id": "5000000000000000001"
+        }
+      ]
+    }
+  }
+}

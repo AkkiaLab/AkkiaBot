@@ -11,6 +11,7 @@ from akkiabot_antispam import (
     AntiSpamClassifier,
     ClassifierSettings,
     LangfuseTracer,
+    SpamContext,
     SpamVerdict,
     Usage,
     VerdictSource,
@@ -36,6 +37,25 @@ def test_fixture_dataset_is_balanced() -> None:
     assert 10 <= spam <= len(samples) - 10
 
 
+def test_fixture_dataset_has_custom_emoji_samples() -> None:
+    """Spam spelled with custom emoji (and similar ham) carries the context the server adds."""
+    samples = [s for s in load_dataset(FIXTURE) if s.context and s.context.custom_emoji]
+    assert {s.is_spam for s in samples} == {True, False}
+
+
+async def test_evaluate_passes_the_sample_context() -> None:
+    seen: list[SpamContext | None] = []
+
+    class Recording:
+        async def classify(self, text: str, *, context: SpamContext | None = None) -> SpamVerdict:
+            seen.append(context)
+            return SpamVerdict(is_spam=False)
+
+    context = SpamContext(sender_name="Bob")
+    await evaluate(Recording(), [Sample(id="a", label=0, text="x", context=context)])
+    assert seen == [context]
+
+
 def test_load_dataset_rejects_bad_labels(tmp_path: Path) -> None:
     path = tmp_path / "bad.jsonl"
     path.write_text('{"id": "a", "label": 2, "text": "x"}\n', encoding="utf-8")
@@ -49,7 +69,7 @@ def test_load_dataset_rejects_bad_labels(tmp_path: Path) -> None:
 class KeywordClassifier:
     """Spam when the text contains a keyword; ``boom`` simulates a fail-open verdict."""
 
-    async def classify(self, text: str) -> SpamVerdict:
+    async def classify(self, text: str, *, context: SpamContext | None = None) -> SpamVerdict:
         if "boom" in text:
             return SpamVerdict(is_spam=False, source=VerdictSource.FAIL_OPEN, error="timeout")
         return SpamVerdict(is_spam="buy" in text)
@@ -249,6 +269,6 @@ def test_main_prints_report(
     )
     assert evaluate_module.main(["--dataset", str(FIXTURE), "--limit", "4"]) == 0
     out = capsys.readouterr().out
-    assert "模型: fake  提示词版本: antispam-v1  结构化输出: 是" in out
+    assert "模型: fake  提示词版本: antispam-v2  结构化输出: 是" in out
     assert "样本数: 4" in out
     assert len(llm.requests) == 4

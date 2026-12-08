@@ -48,6 +48,7 @@ from akkiabot_server.services.background import BackgroundTasks
 from akkiabot_server.services.captcha import CaptchaService
 from akkiabot_server.services.chat_settings import ChatSettingsService
 from akkiabot_server.services.chats import ChatDirectory
+from akkiabot_server.services.custom_emoji import CustomEmojiPolicy, CustomEmojiResolver
 from akkiabot_server.services.ip_lookup import build_ip_lookup
 from akkiabot_server.services.llm import LlmComponents, build_llm
 from akkiabot_server.services.message_log import MessageRecorder
@@ -184,6 +185,10 @@ class Runtime:
                 moderation,
                 background,
                 llm.classifier,
+                CustomEmojiResolver(cache, ttl=antispam.custom_emoji_cache_ttl),
+                custom_emoji_policy=CustomEmojiPolicy(
+                    antispam.custom_emoji_min_count, antispam.custom_emoji_min_ratio
+                ),
                 exempt_message_count=antispam.exempt_message_count,
                 purge_delay=antispam.purge_delay,
                 notice_ttl=antispam.notice_ttl,

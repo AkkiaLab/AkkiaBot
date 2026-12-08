@@ -10,9 +10,9 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any
 
-from akkiabot_antispam.models import SpamContext
+from akkiabot_antispam.models import CustomEmojiContext, SpamContext
 
-DEFAULT_PROMPT_VERSION = "antispam-v1"
+DEFAULT_PROMPT_VERSION = "antispam-v2"
 
 DEFAULT_BASE_PROMPT = """角色： 你是一个善于识别广告、赌博、诈骗信息的智能助理
 任务： 用户向你提供一个文本信息，你需要仔细识别是否是广告、赌博、诈骗信息。
@@ -29,7 +29,9 @@ DEFAULT_BASE_PROMPT = """角色： 你是一个善于识别广告、赌博、诈
 输入： 不会搞薯条我教你，踏马的执行力拉满，别的不能给你，买一辆宝马五系还是没问题！
 结论： 是（广告）
 
-输入可能附带发送者的名字和简介，它们同样可以作为判断依据。"""
+输入可能附带发送者的名字和简介，它们同样可以作为判断依据。
+
+输入可能附带“自定义表情”信息：这类表情在消息内容里只是占位 emoji，读者看到的是表情包图片，你看不到它拼出的具体文字。表情包类型是判断信号之一：字母、数字、文字类（font、letters、字体等）表情包的表情几乎占满整条消息、没有其他正常内容时，常见于用表情拼出的引流广告，可以判为是；消息里还有正常的聊天内容（问候、祝贺、回复他人等），字体表情只是点缀时，不据此判为是。普通表情包用得再多，或表情包未能查询时，也不据此判为是。"""
 
 STRUCTURED_INSTRUCTION = """输出格式：
 只输出一个 JSON 对象，不包含其他文字：
@@ -75,13 +77,32 @@ class Prompt:
 
 
 def user_message(text: str, context: SpamContext | None = None) -> str:
-    """The user turn: the text alone, or labelled lines when sender facts are known."""
-    if context is None or (not context.sender_name and not context.sender_bio):
+    """The user turn: the text alone, or labelled lines when extra facts are known."""
+    if context is None or (
+        not context.sender_name and not context.sender_bio and context.custom_emoji is None
+    ):
         return text
     lines = []
     if context.sender_name:
         lines.append(f"发送者名字: {context.sender_name}")
     if context.sender_bio:
         lines.append(f"发送者简介: {context.sender_bio}")
+    if context.custom_emoji is not None:
+        lines += _custom_emoji_lines(context.custom_emoji)
     lines.append(f"消息内容: {text}")
     return "\n".join(lines)
+
+
+def _custom_emoji_lines(emoji: CustomEmojiContext) -> list[str]:
+    lines = [f"自定义表情: {emoji.count} 个，占可见字符 {emoji.ratio:.0%}"]
+    if not emoji.resolved:
+        lines.append("表情包: 未能查询")
+    elif emoji.sets:
+        sets = "；".join(
+            f"「{s.title}」({s.name}) {s.count} 个" if s.title else f"({s.name}) {s.count} 个"
+            for s in emoji.sets
+        )
+        lines.append(f"表情包: {sets}")
+    else:
+        lines.append("表情包: 不属于任何表情包")
+    return lines

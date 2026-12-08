@@ -43,7 +43,7 @@
 
 改动以下代码时，同时新增或更新夹具和期望表：
 
-- handler 依赖的 update 字段或判定（`bot/captcha.py` 的入群、解除禁言、解封判定，`bot/handlers/` 下的系统消息、入群申请、bot 自身成员变化）；
+- handler 依赖的 update 字段或判定（`bot/captcha.py` 的入群、解除禁言、解封判定，`bot/handlers/` 下的系统消息、入群申请、bot 自身成员变化、反垃圾读取的自定义表情 entity）；
 - 按 Telegram 错误文案判定预期失败的逻辑（`bot/handlers/group.py` 的 `_EXPECTED_*` 表、`bot/commands/config.py` 的 `message_not_modified`、`bot/moderation_api.py` 的错误转换）；
 - 升级 python-telegram-bot 的主版本或次版本：新版本可能把 Bot API 新增的字段设为必填（例如 `ChatMemberRestricted` 的 `can_edit_tag`、`can_react_to_messages`），这时要按新文档补全夹具，并核对 Telegram 实际是否已经下发这些字段。
 

@@ -17,6 +17,7 @@ from telegram import Update
 from akkiabot_core.observability import track_handler
 from akkiabot_server.bot.commands.moderation import execute_ban, reply, resolve
 from akkiabot_server.bot.deps import BotDeps, get_deps
+from akkiabot_server.bot.handlers.antispam import message_custom_emoji
 from akkiabot_server.bot.moderation_api import PtbAntiSpamApi
 from akkiabot_server.bot.types import Context
 from akkiabot_server.services.antispam_guard import AntiSpamApi, SpamReport
@@ -74,6 +75,7 @@ async def spam_command(update: Update, context: Context) -> str | None:
         text=target_message.text or target_message.caption or NO_TEXT,
         status_message_id=status.message_id,
         bot_id=context.bot.id,
+        custom_emoji=message_custom_emoji(target_message),
     )
     deps.background.spawn(
         _run(deps, PtbAntiSpamApi(context.bot), report),
