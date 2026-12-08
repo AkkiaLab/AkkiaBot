@@ -245,11 +245,20 @@ def test_unconfirmed_frontend_run_keeps_the_lease(
         lease.check(Git(repo.dev), b)
 
 
-@pytest.mark.parametrize("blocked_at", ["ci", "smoke", None])
+@pytest.mark.parametrize(
+    ("tag", "blocked_at"),
+    [
+        ("v1.4.0", None),
+        ("v1.5.0", None),
+        ("v1.5.0", "ci"),
+        ("v1.5.0", "smoke"),
+        ("v1.6.0", "version"),
+    ],
+)
 def test_alternative_evidence_requires_ci_and_staging_without_telegram(
-    repo: Repo, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, blocked_at: str | None
+    repo: Repo, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, tag: str, blocked_at: str | None
 ) -> None:
-    version = V("v1.4.0")
+    version = V(tag)
     create_release(repo.git, version)
     repo.commit(version.branch, "deploy/upgrade.sh", "#!/bin/sh\n")
     candidate, _ = create_rc(repo.git, gh, version)
@@ -285,7 +294,8 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
         )
 
     if blocked_at:
-        with pytest.raises(ReleaseError, match="push CI" if blocked_at == "ci" else "冒烟失败"):
+        errors = {"ci": "push CI", "smoke": "冒烟失败", "version": "替代证据仅用于"}
+        with pytest.raises(ReleaseError, match=errors[blocked_at]):
             run()
         assert not gh.alternative_statuses
     else:
