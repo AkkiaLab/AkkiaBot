@@ -339,8 +339,11 @@ def test_rollback_across_migration_is_refused(repo: Repo, gh: FakeGitHub) -> Non
     assert len(runner.calls) == 1  # only read the current version
 
 
-def test_window_uses_alternative_evidence_on_the_latest_v140_rc(repo: Repo, gh: FakeGitHub) -> None:
-    version = V("v1.4.0")
+@pytest.mark.parametrize("tag", ["v1.4.0", "v1.5.0"])
+def test_window_uses_alternative_evidence_on_the_latest_rc(
+    repo: Repo, gh: FakeGitHub, tag: str
+) -> None:
+    version = V(tag)
     create_release(repo.git, version)
     repo.commit(version.branch, "feature.txt", "one\n")
     first, _ = create_rc(repo.git, gh, version)

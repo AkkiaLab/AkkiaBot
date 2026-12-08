@@ -257,22 +257,29 @@ def test_verify_formal_rejects_unsealed_or_moved(repo: Repo, gh: FakeGitHub) -> 
         verify_formal(repo.git, gh, "v1.0.0")
 
 
-@pytest.mark.parametrize("version", ["v1.4.0", "v1.5.0"])
-def test_alternative_evidence_only_qualifies_for_v140(
-    repo: Repo, gh: FakeGitHub, version: str
+@pytest.mark.parametrize(
+    ("version", "allowed"), [("v1.4.0", True), ("v1.5.0", True), ("v1.6.0", False)]
+)
+def test_alternative_evidence_requires_an_allowed_version(
+    repo: Repo, gh: FakeGitHub, version: str, allowed: bool
 ) -> None:
     sha = _accepted_rc(repo, gh, version)
     gh.statuses[sha] = "failure"
     gh.record_alternative_evidence(sha)
-    if version == "v1.4.0":
+    if allowed:
         assert seal(repo.git, gh, V(version)).sha == sha
         assert verify_formal(repo.git, gh, version).sha == sha
         assert gh.acceptance(sha) == "failure"
     else:
         with pytest.raises(ReleaseError, match="staging-acceptance"):
             seal(repo.git, gh, V(version))
+        repo.push(sha, f"refs/tags/{version}")
+        gh.sealed.add(V(version).branch)
+        with pytest.raises(ReleaseError, match="staging-acceptance"):
+            verify_formal(repo.git, gh, version)
 
 
+@pytest.mark.parametrize("tag", ["v1.4.0", "v1.5.0"])
 @pytest.mark.parametrize(
     ("telegram_state", "summary_text"),
     [
@@ -286,10 +293,10 @@ def test_verify_formal_summary_reports_the_evidence_used(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tag: str,
     telegram_state: str,
     summary_text: str,
 ) -> None:
-    tag = "v1.4.0"
     sha = _accepted_rc(repo, gh, tag)
     gh.statuses[sha] = telegram_state
     gh.record_alternative_evidence(sha)

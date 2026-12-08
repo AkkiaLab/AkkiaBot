@@ -32,7 +32,7 @@ from scripts.release.github import (
 )
 from scripts.release.versions import ReleaseError, Version
 
-ALTERNATIVE_VERSION = Version.parse("v1.4.0")
+ALTERNATIVE_VERSIONS = frozenset({Version.parse("v1.4.0"), Version.parse("v1.5.0")})
 
 
 def acceptance_evidence(gh: GitHub, version: Version, sha: str) -> tuple[str | None, str | None]:
@@ -40,7 +40,7 @@ def acceptance_evidence(gh: GitHub, version: Version, sha: str) -> tuple[str | N
     state = gh.acceptance(sha)
     if state == "success":
         return ACCEPTANCE_CONTEXT, state
-    if version == ALTERNATIVE_VERSION and gh.acceptance(sha, ALTERNATIVE_CONTEXT) == "success":
+    if version in ALTERNATIVE_VERSIONS and gh.acceptance(sha, ALTERNATIVE_CONTEXT) == "success":
         return ALTERNATIVE_CONTEXT, state
     return None, state
 
