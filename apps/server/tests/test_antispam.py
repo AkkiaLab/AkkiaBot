@@ -1089,3 +1089,22 @@ async def test_reported_message_without_a_log_row_is_still_recorded(
         "50001",
         "50002",
     ]
+
+
+@pytest.mark.usefixtures("members", "profiles")
+@pytest.mark.parametrize("is_spam", [False, True])
+async def test_reported_plain_text_without_a_log_row_stays_unrecorded(
+    runtime: Runtime, llm: FakeLlm, group: Group, is_spam: bool
+) -> None:
+    """Without custom emoji a missing row is not created (behaviour unchanged)."""
+    update = group.updates.message(
+        "看我主页日入2W", chat=group.chat, from_user=group.user(SPAMMER_ID)
+    )
+    assert update.message is not None
+    target = update.message.to_dict()  # never processed: no message_log row
+    llm.queue(verdict_json(is_spam))
+
+    await _report(group, MEMBER_ID, target)
+
+    async with session_scope(runtime.session_factory) as session:
+        assert await MessageLogRepository(session).get(CHAT, target["message_id"]) is None

@@ -403,16 +403,17 @@ class AntiSpamGuard:
     ) -> None:
         """Store the verdict; the text only for hits, the custom emoji when given.
 
-        For a ``report`` the row is created first when missing (a message sent
-        before the bot joined, or never seen), dated with the reported message
-        so the usual retention applies.
+        For a ``report`` with custom emoji the row is created first when missing
+        (a message sent before the bot joined, or never seen), dated with the
+        reported message so the usual retention applies. Reports without custom
+        emoji are stored exactly as before (nothing when the row is missing).
         """
         data = verdict.model_dump(mode="json") if verdict is not None else None
         if data is None and text is None and custom_emoji is None:
             return
         async with session_scope(self._session_factory) as session:
             repo = MessageLogRepository(session)
-            if report is not None:
+            if report is not None and custom_emoji is not None:
                 await repo.add(
                     chat_id,
                     message_id,

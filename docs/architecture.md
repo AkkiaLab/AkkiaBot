@@ -208,7 +208,7 @@ def verify_init_data(raw: str, bot_token: str, *, max_age: timedelta) -> WebAppI
 
 所有 Telegram ID 一律使用 `BIGINT`。
 
-`message_log` 默认只存 ID。审计字段只在下面的情况写入，和其他行一样在 `TELEGRAM_MESSAGE_LOG_RETENTION_DAYS`（默认 30 天）后由定时任务删除。封禁后清理历史消息时，带 `text` 或 `custom_emoji` 的行保留到保留期结束，只有 `spam_verdict` 的行照常删除。被举报的消息如果还没有 `message_log` 行（例如机器人入群前发出的消息），写入审计字段时按原消息的发送时间补建该行，保留期照常计算：
+`message_log` 默认只存 ID。审计字段只在下面的情况写入，和其他行一样在 `TELEGRAM_MESSAGE_LOG_RETENTION_DAYS`（默认 30 天）后由定时任务删除。封禁后清理历史消息时，带 `text` 或 `custom_emoji` 的行保留到保留期结束，只有 `spam_verdict` 的行照常删除。含自定义表情的被举报消息如果还没有 `message_log` 行（例如机器人入群前发出的消息），写入审计字段时按原消息的发送时间补建该行，保留期照常计算；不含自定义表情的举报不补建，与之前一致：
 
 | 字段 | 何时写入 | 用途 |
 | --- | --- | --- |
