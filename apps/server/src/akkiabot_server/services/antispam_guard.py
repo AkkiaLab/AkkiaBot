@@ -7,6 +7,10 @@ Group messages (text or media caption) go through::
         after ``purge_delay`` and post a notice that deletes itself after
         ``notice_ttl``.
 
+Messages made mostly of custom emoji (``custom_emoji_policy``) get the sticker
+sets behind the emoji looked up and passed to the LLM, which otherwise only sees
+placeholder emoji (see :mod:`akkiabot_server.services.custom_emoji`).
+
 Members with more than ``exempt_message_count`` recorded messages are exempt
 (3 by default); administrators are never acted upon. Every verdict is
 stored in ``message_log.spam_verdict`` (the text only for hits, for auditing)
@@ -33,18 +37,26 @@ from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from akkiabot_antispam import FAIL_OPEN_ERRORS, SpamContext, SpamVerdict
+from akkiabot_antispam import FAIL_OPEN_ERRORS, CustomEmojiContext, SpamContext, SpamVerdict
 from akkiabot_core.db import ChatMemberRepository, MessageLogRepository, Restriction, session_scope
 from akkiabot_core.observability import (
+    count_antispam_custom_emoji,
     count_antispam_verdict,
     count_moderation_action,
     count_telegram_api_error,
+    init_antispam_custom_emoji,
     init_antispam_llm_errors,
     observe_antispam_llm,
 )
 from akkiabot_core.telegram import escape_markdown_v2, public_name
 from akkiabot_server.services.background import BackgroundTasks
 from akkiabot_server.services.chat_settings import ChatSettingsService
+from akkiabot_server.services.custom_emoji import (
+    CustomEmojiPolicy,
+    CustomEmojiResolver,
+    CustomEmojiStats,
+    StickerApi,
+)
 from akkiabot_server.services.moderation import (
     ModerationApi,
     ModerationApiError,
@@ -71,7 +83,7 @@ class AdminInfo:
     is_bot: bool = False
 
 
-class AntiSpamApi(ModerationApi, Protocol):
+class AntiSpamApi(ModerationApi, StickerApi, Protocol):
     """Telegram operations used here (implemented by the bot layer).
 
     Like :class:`ModerationApi`, failures raise :class:`ModerationApiError` or
@@ -112,6 +124,7 @@ class GroupMessage:
     sender_id: int
     sender_name: str
     text: str
+    custom_emoji: CustomEmojiStats | None = None
 
 
 class GuardAction(StrEnum):
@@ -147,6 +160,7 @@ class SpamReport:
     status_message_id: int
     """The bot's "report received" message, edited with the result."""
     bot_id: int
+    custom_emoji: CustomEmojiStats | None = None
 
 
 class ReportAction(StrEnum):
@@ -172,6 +186,27 @@ def _verdict_label(verdict: SpamVerdict | None) -> str:
 type Sleep = Callable[[float], Awaitable[None]]
 
 
+class CustomEmojiResult(StrEnum):
+    """``result`` label of ``antispam_custom_emoji_checks_total``."""
+
+    BELOW_THRESHOLD = "below_threshold"
+    RESOLVED = "resolved"
+    LOOKUP_FAILED = "lookup_failed"
+
+
+DEFAULT_CUSTOM_EMOJI_POLICY = CustomEmojiPolicy()
+
+
+class CheckSource(StrEnum):
+    MESSAGE = "message"
+    REPORT = "report"
+
+
+init_antispam_custom_emoji(
+    [source.value for source in CheckSource], [result.value for result in CustomEmojiResult]
+)
+
+
 class AntiSpamGuard:
     def __init__(
         self,
@@ -180,7 +215,9 @@ class AntiSpamGuard:
         moderation: ModerationService,
         background: BackgroundTasks,
         classifier: SpamClassifier | None,
+        custom_emoji: CustomEmojiResolver,
         *,
+        custom_emoji_policy: CustomEmojiPolicy = DEFAULT_CUSTOM_EMOJI_POLICY,
         exempt_message_count: int = 3,
         purge_delay: float = 5.0,
         notice_ttl: float = 60.0,
@@ -191,6 +228,8 @@ class AntiSpamGuard:
         self._moderation = moderation
         self._background = background
         self.classifier = classifier
+        self._custom_emoji = custom_emoji
+        self.custom_emoji_policy = custom_emoji_policy
         self.exempt_message_count = exempt_message_count
         self._purge_delay = purge_delay
         self._notice_ttl = notice_ttl
@@ -210,6 +249,20 @@ class AntiSpamGuard:
         observe_antispam_llm(time.perf_counter() - start, error=verdict.error)
         return verdict
 
+    async def custom_emoji_context(
+        self, api: AntiSpamApi, stats: CustomEmojiStats | None, source: CheckSource
+    ) -> CustomEmojiContext | None:
+        """Sticker set facts for messages made mostly of custom emoji (else ``None``)."""
+        if stats is None or self.classifier is None:
+            return None
+        if not self.custom_emoji_policy.applies(stats):
+            count_antispam_custom_emoji(source.value, CustomEmojiResult.BELOW_THRESHOLD.value)
+            return None
+        context = await self._custom_emoji.describe(api, stats)
+        result = CustomEmojiResult.RESOLVED if context.resolved else CustomEmojiResult.LOOKUP_FAILED
+        count_antispam_custom_emoji(source.value, result.value)
+        return context
+
     # ---------------------------------------------------------- group messages
     async def check(self, api: AntiSpamApi, message: GroupMessage) -> GuardOutcome:
         outcome = await self._check(api, message)
@@ -228,6 +281,7 @@ class AntiSpamGuard:
                 "verdict": _verdict_label(outcome.verdict),
                 "category": outcome.verdict.category if outcome.verdict else None,
                 "prompt_version": outcome.verdict.prompt_version if outcome.verdict else None,
+                "custom_emoji_count": message.custom_emoji.count if message.custom_emoji else 0,
             },
         )
         return outcome
@@ -248,7 +302,10 @@ class AntiSpamGuard:
         if self.classifier is None:
             return GuardOutcome(GuardAction.UNAVAILABLE)
 
-        verdict = await self.classify(message.text)
+        emoji = await self.custom_emoji_context(api, message.custom_emoji, CheckSource.MESSAGE)
+        verdict = await self.classify(
+            message.text, SpamContext(custom_emoji=emoji) if emoji is not None else None
+        )
         assert verdict is not None  # noqa: S101 - classifier is configured
         if not verdict.is_spam:
             await self._record(message.chat_id, message.message_id, verdict, text=None)
@@ -354,8 +411,10 @@ class AntiSpamGuard:
         except Exception:  # best effort: judge without the bio
             count_telegram_api_error("getChat")
             logger.warning("antispam: could not read the reported user's bio", exc_info=True)
+        emoji = await self.custom_emoji_context(api, report.custom_emoji, CheckSource.REPORT)
         verdict = await self.classify(
-            report.text, SpamContext(sender_name=report.target_name, sender_bio=bio)
+            report.text,
+            SpamContext(sender_name=report.target_name, sender_bio=bio, custom_emoji=emoji),
         )
         if verdict is not None and verdict.is_spam:
             outcome = await self._ban_reported(api, report, verdict)

@@ -29,6 +29,7 @@ from telegram.ext import filters
 
 from akkiabot_server.bot.captcha import ban_lifted, joined, mute_lifted, restricted_by_admin
 from akkiabot_server.bot.commands.config import message_not_modified
+from akkiabot_server.bot.handlers.antispam import message_custom_emoji
 from akkiabot_server.bot.handlers.group import expected_delete_failure
 from akkiabot_server.bot.moderation_api import translate_errors
 from akkiabot_server.runtime import Runtime
@@ -98,6 +99,7 @@ UPDATE_KINDS: dict[str, str] = {
     "chat_member_unbanned_by_admin": "chat_member",
     "message_new_chat_members": "message",
     "message_left_chat_member": "message",
+    "message_custom_emoji_text": "message",
     "chat_join_request": "chat_join_request",
     "my_chat_member_promoted_to_admin": "my_chat_member",
 }
@@ -215,6 +217,18 @@ async def test_service_message_is_recognised_and_deleted(
     await runtime.application.process_update(update)
     (deleted,) = api.calls_to("deleteMessage")
     assert int(deleted["chat_id"]) == FIXTURE_CHAT
+
+
+async def test_custom_emoji_entities_are_counted(runtime: Runtime) -> None:
+    """UTF-16 entity offsets map onto the placeholders the antispam guard counts."""
+    update = _update("message_custom_emoji_text", runtime.application.bot)
+    assert filters.TEXT.check_update(update)
+    assert update.message is not None
+    stats = message_custom_emoji(update.message)
+    assert stats is not None
+    assert stats.count == 3
+    assert stats.ids == ("5000000000000000001", "5000000000000000002", "5000000000000000001")
+    assert stats.ratio == pytest.approx(3 / 5)  # 3 placeholders out of 5 visible characters
 
 
 async def test_join_request_notice_goes_to_the_applicant(runtime: Runtime, api: FakeBotApi) -> None:

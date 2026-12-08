@@ -1,0 +1,116 @@
+"""Custom emoji stats and sticker set lookups (no Telegram)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+import pytest
+
+from akkiabot_antispam import StickerSetUsage
+from akkiabot_core.cache import MemoryCache
+from akkiabot_server.services.custom_emoji import (
+    MAX_SETS,
+    CustomEmojiPolicy,
+    CustomEmojiResolver,
+    CustomEmojiStats,
+    CustomEmojiSticker,
+    custom_emoji_stats,
+)
+from akkiabot_server.services.moderation import ModerationApiError
+from akkiabot_server.testing import metric_value
+
+
+def test_stats_count_visible_characters() -> None:
+    assert custom_emoji_stats("hello", []) is None
+    stats = custom_emoji_stats("🅰 🅱  hi", [("🅰", "1"), ("🅱", "2")])
+    assert stats == CustomEmojiStats(2, 0.5, ("1", "2"))
+    only = custom_emoji_stats(" 🅰🅰 ", [("🅰", "1"), ("🅰", "1")])
+    assert only is not None
+    assert only.ratio == 1.0
+    assert only.ids == ("1", "1")
+
+
+def test_policy_needs_both_count_and_ratio() -> None:
+    policy = CustomEmojiPolicy(min_count=5, min_ratio=0.5)
+    assert policy.applies(CustomEmojiStats(5, 0.5, ()))
+    assert not policy.applies(CustomEmojiStats(4, 1.0, ()))
+    assert not policy.applies(CustomEmojiStats(9, 0.49, ()))
+
+
+class FakeStickers:
+    def __init__(self, sets: Mapping[str, str | None], titles: Mapping[str, str]) -> None:
+        self.sets = sets
+        self.titles = titles
+        self.sticker_calls: list[list[str]] = []
+        self.title_calls: list[str] = []
+        self.fail_titles = False
+
+    async def get_custom_emoji_stickers(
+        self, custom_emoji_ids: Sequence[str]
+    ) -> Sequence[CustomEmojiSticker]:
+        self.sticker_calls.append(list(custom_emoji_ids))
+        return [CustomEmojiSticker(i, self.sets[i]) for i in custom_emoji_ids if i in self.sets]
+
+    async def get_sticker_set_title(self, name: str) -> str:
+        self.title_calls.append(name)
+        if self.fail_titles:
+            raise ModerationApiError("Bad Request: STICKERSET_INVALID")
+        return self.titles[name]
+
+
+def _stats(*ids: str) -> CustomEmojiStats:
+    return CustomEmojiStats(len(ids), 1.0, ids)
+
+
+async def test_describe_groups_by_set_and_caches() -> None:
+    api = FakeStickers(
+        {"a": "font", "b": "font", "c": "cats", "d": None}, {"font": "Font", "cats": "Cats"}
+    )
+    resolver = CustomEmojiResolver(MemoryCache())
+
+    context = await resolver.describe(api, _stats("a", "b", "a", "c", "d", "unknown"))
+
+    assert context.resolved
+    assert context.count == 6
+    assert context.sets == (
+        StickerSetUsage(name="font", title="Font", count=3),
+        StickerSetUsage(name="cats", title="Cats", count=1),
+    )
+    assert api.sticker_calls == [["a", "b", "c", "d", "unknown"]]  # unique ids, one call
+    await resolver.describe(api, _stats("a", "c", "d"))
+    assert len(api.sticker_calls) == 1  # all cached, including "no set"
+    assert api.title_calls == ["font", "cats"]
+    await resolver.describe(api, _stats("unknown"))
+    assert api.sticker_calls[-1] == ["unknown"]  # ids Telegram did not know are retried
+
+
+async def test_only_the_most_used_sets_are_described() -> None:
+    sets = {str(i): f"set{i}" for i in range(MAX_SETS + 2)}
+    api = FakeStickers(sets, {name: name.upper() for name in sets.values()})
+    ids = [str(i) for i in range(MAX_SETS + 2)] + ["0", "0", "1"]
+    context = await CustomEmojiResolver(MemoryCache()).describe(api, _stats(*ids))
+    assert [s.name for s in context.sets] == ["set0", "set1", "set2"]
+    assert len(api.title_calls) == MAX_SETS
+
+
+async def test_title_failure_keeps_the_set_name() -> None:
+    api = FakeStickers({"a": "font"}, {})
+    api.fail_titles = True
+    errors = metric_value("akkiabot_telegram_api_errors_total", method="getStickerSet")
+    context = await CustomEmojiResolver(MemoryCache()).describe(api, _stats("a"))
+    assert context.resolved
+    assert context.sets == (StickerSetUsage(name="font", title=None, count=1),)
+    assert metric_value("akkiabot_telegram_api_errors_total", method="getStickerSet") == errors + 1
+
+
+class BrokenCache(MemoryCache):
+    async def get(self, key: str) -> str | None:
+        raise ConnectionError("cache down")
+
+
+async def test_cache_failure_fails_open(caplog: pytest.LogCaptureFixture) -> None:
+    api = FakeStickers({"a": "font"}, {"font": "Font"})
+    context = await CustomEmojiResolver(BrokenCache()).describe(api, _stats("a", "a"))
+    assert not context.resolved
+    assert (context.count, context.sets) == (2, ())
+    assert "custom emoji lookup failed" in caplog.text

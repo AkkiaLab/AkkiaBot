@@ -101,6 +101,14 @@ ANTISPAM_LLM_ERRORS_TOTAL = Counter(
     namespace=NAMESPACE,
     registry=REGISTRY,
 )
+ANTISPAM_CUSTOM_EMOJI_CHECKS_TOTAL = Counter(
+    "antispam_custom_emoji_checks_total",
+    "Checked messages containing custom emoji, by source (message / report) and result "
+    "(below_threshold / resolved / lookup_failed).",
+    ["source", "result"],
+    namespace=NAMESPACE,
+    registry=REGISTRY,
+)
 TELEGRAM_API_ERRORS_TOTAL = Counter(
     "telegram_api_errors_total",
     "Failed Bot API calls made by business code, by method (rate limits included).",
@@ -191,6 +199,18 @@ def count_moderation_action(action: str, amount: int = 1) -> None:
 def count_antispam_verdict(verdict: str, action: str) -> None:
     """``verdict``: spam / ham / error / skipped; ``action``: what was done about it."""
     ANTISPAM_VERDICT_TOTAL.labels(verdict=verdict, action=action).inc()
+
+
+def init_antispam_custom_emoji(sources: Iterable[str], results: Iterable[str]) -> None:
+    """Export ``antispam_custom_emoji_checks_total`` as 0 for every label pair (see below)."""
+    results = list(results)
+    for source in sources:
+        for result in results:
+            ANTISPAM_CUSTOM_EMOJI_CHECKS_TOTAL.labels(source=source, result=result)
+
+
+def count_antispam_custom_emoji(source: str, result: str) -> None:
+    ANTISPAM_CUSTOM_EMOJI_CHECKS_TOTAL.labels(source=source, result=result).inc()
 
 
 def init_antispam_llm_errors(errors: Iterable[str]) -> None:
