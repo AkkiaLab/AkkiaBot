@@ -177,13 +177,32 @@ class MessageLogRepository:
         return await self.session.get(MessageLog, (chat_id, message_id))
 
     async def mark_spam(
-        self, chat_id: int, message_id: int, *, verdict: dict[str, Any], text: str | None
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        verdict: dict[str, Any],
+        text: str | None,
+        custom_emoji: dict[str, Any] | None = None,
     ) -> None:
-        """Attach the spam verdict, and keep the text for auditing."""
+        """Attach the spam verdict, and keep the text (and custom emoji) for auditing."""
+        values: dict[str, Any] = {"spam_verdict": verdict, "text": text}
+        if custom_emoji is not None:
+            values["custom_emoji"] = custom_emoji
         await self.session.execute(
             update(MessageLog)
             .where(MessageLog.chat_id == chat_id, MessageLog.message_id == message_id)
-            .values(spam_verdict=verdict, text=text)
+            .values(**values)
+        )
+
+    async def record_custom_emoji(
+        self, chat_id: int, message_id: int, custom_emoji: dict[str, Any]
+    ) -> None:
+        """Keep the custom emoji of a message (no text), e.g. a reported message."""
+        await self.session.execute(
+            update(MessageLog)
+            .where(MessageLog.chat_id == chat_id, MessageLog.message_id == message_id)
+            .values(custom_emoji=custom_emoji)
         )
 
     async def list_message_ids(self, chat_id: int, user_id: int) -> Sequence[int]:
@@ -207,8 +226,9 @@ class MessageLogRepository:
     async def delete_messages(self, chat_id: int, message_ids: Sequence[int]) -> int:
         """Forget messages that were deleted in Telegram.
 
-        Audit rows (spam hits whose ``text`` was kept) stay until the retention
-        cleanup, so purging a spammer's history does not erase the evidence.
+        Audit rows (spam hits whose ``text`` was kept, reported messages whose
+        ``custom_emoji`` was kept) stay until the retention cleanup, so purging a
+        spammer's history does not erase the evidence.
         """
         if not message_ids:
             return 0
@@ -217,6 +237,7 @@ class MessageLogRepository:
                 MessageLog.chat_id == chat_id,
                 MessageLog.message_id.in_(message_ids),
                 MessageLog.text.is_(None),
+                MessageLog.custom_emoji.is_(None),
             )
         )
         assert isinstance(result, CursorResult)  # noqa: S101

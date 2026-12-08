@@ -10,6 +10,8 @@ from akkiabot_antispam import StickerSetUsage
 from akkiabot_core.cache import MemoryCache
 from akkiabot_server.services.custom_emoji import (
     MAX_SETS,
+    SNAPSHOT_VERSION,
+    CustomEmojiEntity,
     CustomEmojiPolicy,
     CustomEmojiResolver,
     CustomEmojiStats,
@@ -130,3 +132,86 @@ async def test_stickers_outside_any_set_are_resolved() -> None:
     assert context.resolved
     assert context.sets == ()
     assert api.title_calls == []
+
+
+def _with_entities(*ids: str) -> CustomEmojiStats:
+    entities = tuple(
+        CustomEmojiEntity(offset=2 * n, length=2, custom_emoji_id=i) for n, i in enumerate(ids)
+    )
+    return CustomEmojiStats(len(ids), 0.75, ids, entities)
+
+
+def test_stats_keep_the_entities() -> None:
+    entities = [CustomEmojiEntity(0, 2, "1"), CustomEmojiEntity(3, 2, "2")]
+    stats = custom_emoji_stats("🅰 🅱", [("🅰", "1"), ("🅱", "2")], entities)
+    assert stats is not None
+    assert stats.entities == tuple(entities)
+
+
+async def test_snapshot_reuses_the_lookup_cache_without_api_calls() -> None:
+    api = FakeStickers({"a": "font", "b": "font", "c": None}, {"font": "Font"})
+    resolver = CustomEmojiResolver(MemoryCache())
+    await resolver.describe(api, _stats("a", "b", "c"))
+    calls = (list(api.sticker_calls), list(api.title_calls))
+
+    record = await resolver.snapshot(_with_entities("a", "b", "a", "c", "z"))
+
+    assert (api.sticker_calls, api.title_calls) == calls  # cache only
+    assert record == {
+        "version": SNAPSHOT_VERSION,
+        "count": 5,
+        "ratio": 0.75,
+        "entities": [
+            {
+                "type": "custom_emoji",
+                "offset": 0,
+                "length": 2,
+                "custom_emoji_id": "a",
+                "set_name": "font",
+            },
+            {
+                "type": "custom_emoji",
+                "offset": 2,
+                "length": 2,
+                "custom_emoji_id": "b",
+                "set_name": "font",
+            },
+            {
+                "type": "custom_emoji",
+                "offset": 4,
+                "length": 2,
+                "custom_emoji_id": "a",
+                "set_name": "font",
+            },
+            {
+                "type": "custom_emoji",
+                "offset": 6,
+                "length": 2,
+                "custom_emoji_id": "c",
+                "set_name": "",
+            },
+            {
+                "type": "custom_emoji",
+                "offset": 8,
+                "length": 2,
+                "custom_emoji_id": "z",
+                "set_name": None,
+            },
+        ],
+        "sets": [{"name": "font", "title": "Font", "count": 3}],
+    }
+
+
+async def test_snapshot_without_cached_lookups_keeps_the_entities() -> None:
+    record = await CustomEmojiResolver(MemoryCache()).snapshot(_with_entities("a", "b"))
+    assert [e["set_name"] for e in record["entities"]] == [None, None]
+    assert [e["custom_emoji_id"] for e in record["entities"]] == ["a", "b"]
+    assert record["sets"] == []
+
+
+async def test_snapshot_cache_failure_keeps_the_entities(caplog: pytest.LogCaptureFixture) -> None:
+    record = await CustomEmojiResolver(BrokenCache()).snapshot(_with_entities("a"))
+    assert record["entities"][0]["custom_emoji_id"] == "a"
+    assert record["entities"][0]["set_name"] is None
+    assert record["sets"] == []
+    assert "cache unavailable for the record" in caplog.text

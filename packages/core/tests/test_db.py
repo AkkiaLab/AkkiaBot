@@ -27,12 +27,13 @@ from akkiabot_core.db import (
     ping,
     session_scope,
 )
-from akkiabot_core.db.migrate import upgrade, upgrade_engine
+from akkiabot_core.db.migrate import downgrade_engine, upgrade, upgrade_engine
 
 # Supergroup ids are 13 digits starting with -100 and overflow INT32.
 SUPERGROUP = -1001234567890
 BIG_USER = 7_123_456_789  # user ids already exceed 2**31
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
+HEAD = "0002"
 
 
 @pytest.fixture
@@ -59,7 +60,7 @@ async def test_migration_creates_tables(engine: AsyncEngine) -> None:
         names = await conn.run_sync(tables)
         version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
     assert {"chat", "chat_member", "message_log", "captcha_challenge"} <= names
-    assert version == "0001"
+    assert version == HEAD
 
 
 async def test_migration_matches_models(engine: AsyncEngine) -> None:
@@ -77,7 +78,60 @@ async def test_sync_upgrade_entry_point(db_url: str, empty_engine: AsyncEngine) 
     await asyncio.to_thread(upgrade, db_url)  # idempotent
     async with empty_engine.connect() as conn:
         version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
+    assert version == HEAD
+
+
+def _message_log_columns(conn: Connection) -> set[str]:
+    return {c["name"] for c in inspect(conn).get_columns("message_log")}
+
+
+def _message_log_indexes(conn: Connection) -> set[str]:
+    return {i["name"] or "" for i in inspect(conn).get_indexes("message_log")}
+
+
+async def test_custom_emoji_migration_on_an_empty_database(empty_engine: AsyncEngine) -> None:
+    await upgrade_engine(empty_engine, "0002")
+    async with empty_engine.connect() as conn:
+        assert "custom_emoji" in await conn.run_sync(_message_log_columns)
+    await downgrade_engine(empty_engine, "0001")
+    async with empty_engine.connect() as conn:
+        assert "custom_emoji" not in await conn.run_sync(_message_log_columns)
+        version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
     assert version == "0001"
+
+
+async def test_custom_emoji_migration_keeps_existing_rows(empty_engine: AsyncEngine) -> None:
+    """Upgrade and roll back over a database that already holds message_log rows."""
+    await upgrade_engine(empty_engine, "0001")
+    factory = create_session_factory(empty_engine)
+    async with session_scope(factory) as session:
+        repo = MessageLogRepository(session)  # these writes do not touch custom_emoji
+        for message_id in (1, 2):
+            await repo.add(SUPERGROUP, message_id, user_id=BIG_USER, created_at=NOW)
+        await repo.mark_spam(SUPERGROUP, 2, verdict={"is_spam": True}, text="buy")
+
+    await upgrade_engine(empty_engine, "0002")
+    async with session_scope(factory) as session:
+        repo = MessageLogRepository(session)
+        old = await repo.get(SUPERGROUP, 2)
+        assert old is not None
+        assert (old.text, old.custom_emoji) == ("buy", None)
+        await repo.record_custom_emoji(SUPERGROUP, 1, {"version": 1, "count": 5})
+    indexes = {"ix_message_log_chat_id_user_id", "ix_message_log_created_at"}
+
+    await downgrade_engine(empty_engine, "0001")
+    async with empty_engine.connect() as conn:
+        assert "custom_emoji" not in await conn.run_sync(_message_log_columns)
+        assert indexes <= await conn.run_sync(_message_log_indexes)
+        rows = (
+            await conn.execute(text("SELECT message_id, text FROM message_log ORDER BY message_id"))
+        ).all()
+    assert [tuple(r) for r in rows] == [(1, None), (2, "buy")]
+
+    await upgrade_engine(empty_engine, "0002")  # upgrading again after a rollback works
+    async with empty_engine.connect() as conn:
+        assert "custom_emoji" in await conn.run_sync(_message_log_columns)
+        assert indexes <= await conn.run_sync(_message_log_indexes)
 
 
 async def test_ping(engine: AsyncEngine) -> None:
@@ -199,6 +253,8 @@ async def test_message_log(session: AsyncSession) -> None:
     assert ham is not None
     assert (ham.spam_verdict, ham.text) == ({"is_spam": False}, None)
 
+    assert plain.custom_emoji is None  # only stored when asked for
+
     assert await repo.delete_older_than(NOW - timedelta(days=7)) == 1
     assert await repo.delete_messages(SUPERGROUP, [1, 3]) == 2
     assert await repo.delete_messages(SUPERGROUP, []) == 0
@@ -206,6 +262,35 @@ async def test_message_log(session: AsyncSession) -> None:
     assert await repo.delete_messages(SUPERGROUP, [2]) == 0
     await session.commit()
     assert list(await repo.list_message_ids(SUPERGROUP, BIG_USER)) == [2]
+
+
+async def test_message_log_custom_emoji(session: AsyncSession) -> None:
+    repo = MessageLogRepository(session)
+    for message_id in (1, 2, 3):
+        await repo.add(SUPERGROUP, message_id, user_id=BIG_USER, created_at=NOW)
+    record = {
+        "version": 1,
+        "entities": [{"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "1"}],
+    }
+    await repo.mark_spam(SUPERGROUP, 1, verdict={"is_spam": True}, text="x", custom_emoji=record)
+    await repo.record_verdict(SUPERGROUP, 2, verdict={"is_spam": False})
+    await repo.record_custom_emoji(SUPERGROUP, 2, record)
+    await session.commit()
+    session.expunge_all()
+
+    hit, reported, plain = [await repo.get(SUPERGROUP, i) for i in (1, 2, 3)]
+    assert hit is not None
+    assert (hit.text, hit.custom_emoji) == ("x", record)
+    assert reported is not None
+    assert (reported.text, reported.custom_emoji) == (None, record)
+    assert plain is not None
+    assert plain.custom_emoji is None
+
+    # Rows keeping custom emoji survive a history purge, until the retention cleanup.
+    assert await repo.delete_messages(SUPERGROUP, [1, 2, 3]) == 1
+    await session.commit()
+    assert list(await repo.list_message_ids(SUPERGROUP, BIG_USER)) == [1, 2]
+    assert await repo.delete_older_than(NOW + timedelta(days=1)) == 2
 
 
 async def test_captcha_challenge_lifecycle(session: AsyncSession) -> None:

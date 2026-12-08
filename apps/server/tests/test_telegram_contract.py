@@ -229,6 +229,12 @@ async def test_custom_emoji_entities_are_counted(runtime: Runtime) -> None:
     assert stats.count == 3
     assert stats.ids == ("5000000000000000001", "5000000000000000002", "5000000000000000001")
     assert stats.ratio == pytest.approx(3 / 5)  # 3 placeholders out of 5 visible characters
+    # The raw UTF-16 offsets/lengths are kept as sent, for the audit record.
+    assert [(e.offset, e.length, e.custom_emoji_id) for e in stats.entities] == [
+        (0, 2, "5000000000000000001"),
+        (2, 2, "5000000000000000002"),
+        (5, 2, "5000000000000000001"),
+    ]
 
 
 async def test_join_request_notice_goes_to_the_applicant(runtime: Runtime, api: FakeBotApi) -> None:

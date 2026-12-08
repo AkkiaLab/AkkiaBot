@@ -13,6 +13,10 @@ for a long time in the shared :class:`~akkiabot_core.cache.Cache`: once warm, a
 message costs no Bot API call. Lookups are best effort: when the stickers cannot be
 looked up the classifier gets the counts only (``resolved=False``); when only a
 set title cannot be fetched, the set is described by its short name.
+
+For backtesting, :meth:`CustomEmojiResolver.snapshot` describes the entities of
+a message with whatever the cache already knows (never calling the Bot API);
+the guard stores it in ``message_log.custom_emoji`` alongside the audit text.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import logging
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from akkiabot_antispam import CustomEmojiContext, StickerSetUsage
 from akkiabot_core.cache import Cache
@@ -39,6 +43,19 @@ _EMOJI_KEY = "antispam:custom_emoji:"
 _SET_KEY = "antispam:sticker_set:"
 
 
+SNAPSHOT_VERSION = 1
+"""Version of the ``message_log.custom_emoji`` document (see :meth:`CustomEmojiResolver.snapshot`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class CustomEmojiEntity:
+    """A ``custom_emoji`` entity as Telegram sent it (offset/length in UTF-16 code units)."""
+
+    offset: int
+    length: int
+    custom_emoji_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class CustomEmojiStats:
     """Custom emoji of one message, counted locally (no API call)."""
@@ -48,9 +65,15 @@ class CustomEmojiStats:
     """Share of the visible (non-whitespace) characters covered by custom emoji."""
     ids: tuple[str, ...]
     """``custom_emoji_id`` of every occurrence, in order (repeats included)."""
+    entities: tuple[CustomEmojiEntity, ...] = ()
+    """The entities behind :attr:`ids`, kept for the audit record."""
 
 
-def custom_emoji_stats(text: str, spans: Sequence[tuple[str, str]]) -> CustomEmojiStats | None:
+def custom_emoji_stats(
+    text: str,
+    spans: Sequence[tuple[str, str]],
+    entities: Sequence[CustomEmojiEntity] = (),
+) -> CustomEmojiStats | None:
     """Stats from ``(placeholder text, custom_emoji_id)`` pairs; ``None`` without custom emoji.
 
     Lengths are counted in code points of the visible characters, so spaces
@@ -61,7 +84,8 @@ def custom_emoji_stats(text: str, spans: Sequence[tuple[str, str]]) -> CustomEmo
     visible = sum(not c.isspace() for c in text)
     covered = sum(not c.isspace() for placeholder, _ in spans for c in placeholder)
     ratio = min(covered / visible, 1.0) if visible else 0.0
-    return CustomEmojiStats(len(spans), ratio, tuple(emoji_id for _, emoji_id in spans))
+    ids = tuple(emoji_id for _, emoji_id in spans)
+    return CustomEmojiStats(len(spans), ratio, ids, tuple(entities))
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,3 +187,46 @@ class CustomEmojiResolver:
             logger.warning("antispam: sticker set lookup failed", exc_info=True)
             return None
         return title
+
+    async def snapshot(self, stats: CustomEmojiStats) -> dict[str, Any]:
+        """The ``message_log.custom_emoji`` document, from the cache only.
+
+        Never calls the Bot API: sets and titles are filled in when an earlier
+        lookup (:meth:`describe`) cached them. Per entity, ``set_name`` is the
+        set's short name, ``""`` when Telegram confirmed the emoji belongs to no
+        set, and ``None`` when it is unknown (never looked up, or the cache is
+        unavailable). ``sets`` lists every known set with its title (``None``
+        when not cached) and number of occurrences.
+        """
+        names: dict[str, str] = {}
+        titles: dict[str, str | None] = {}
+        try:
+            for emoji_id in dict.fromkeys(stats.ids):
+                cached = await self._cache.get(_EMOJI_KEY + emoji_id)
+                if cached is not None:
+                    names[emoji_id] = json.loads(cached)
+            for name in dict.fromkeys(n for n in names.values() if n):
+                titles[name] = await self._cache.get(_SET_KEY + name)
+        except Exception:  # best effort: the entities alone are still worth keeping
+            logger.warning("antispam: custom emoji cache unavailable for the record", exc_info=True)
+            names, titles = {}, {}
+        usage = Counter(names[i] for i in stats.ids if names.get(i))
+        return {
+            "version": SNAPSHOT_VERSION,
+            "count": stats.count,
+            "ratio": round(stats.ratio, 4),
+            "entities": [
+                {
+                    "type": "custom_emoji",
+                    "offset": e.offset,
+                    "length": e.length,
+                    "custom_emoji_id": e.custom_emoji_id,
+                    "set_name": names.get(e.custom_emoji_id),
+                }
+                for e in stats.entities
+            ],
+            "sets": [
+                {"name": name, "title": titles.get(name), "count": count}
+                for name, count in usage.most_common()
+            ],
+        }

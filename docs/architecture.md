@@ -203,10 +203,36 @@ def verify_init_data(raw: str, bot_token: str, *, max_age: timedelta) -> WebAppI
 | --- | --- | --- |
 | `chat` | `id BIGINT PK`（Telegram chat id）、`type`、`title`、`settings JSON`（通用 `sa.JSON` 类型，在 PostgreSQL 上通过 `with_variant(JSONB)` 使用 JSONB，在 SQLite 上为普通 JSON；Alembic 迁移使用同一可移植类型）、`created_at`、`updated_at` | 群配置合并为一个 JSONB 字段（`antispam`、`captcha`、`warn`、`max_warn_count`、`delete_service_messages` 等），由 pydantic 模型校验 |
 | `chat_member` | `(chat_id, user_id) UNIQUE`、`restriction`（enum：none / captcha_mute / spam_mute / admin_ban …）、`restricted_by`、`restricted_until`、`warn_count`、`message_count`、`joined_at`、`last_message_at` | 成员的限制状态、警告数与发言统计 |
-| `message_log` | `chat_id`、`message_id`、`user_id`、`created_at`、`spam_verdict`（nullable）、`text`（nullable，默认不写入） | 用于封禁时批量删除和反垃圾审计；定时清理 |
+| `message_log` | `chat_id`、`message_id`、`user_id`、`created_at`、`spam_verdict`（nullable）、`text`（nullable，默认不写入）、`custom_emoji`（nullable JSON，默认不写入） | 用于封禁时批量删除和反垃圾审计；定时清理 |
 | `captcha_challenge` | `id UUID`、`chat_id`、`user_id`、`status`、`created_at`、`expires_at`、`group_message_id` | 把 start payload、Mini App 回调和超时处理绑定到同一条记录 |
 
 所有 Telegram ID 一律使用 `BIGINT`。
+
+`message_log` 默认只存 ID。审计字段只在下面的情况写入，和其他行一样在 `TELEGRAM_MESSAGE_LOG_RETENTION_DAYS`（默认 30 天）后由定时任务删除。封禁后清理历史消息时，带 `text` 或 `custom_emoji` 的行保留到保留期结束，只有 `spam_verdict` 的行照常删除。含自定义表情的被举报消息如果还没有 `message_log` 行（例如机器人入群前发出的消息），写入审计字段时按原消息的发送时间补建该行，保留期照常计算；不含自定义表情的举报不补建，与之前一致：
+
+| 字段 | 何时写入 | 用途 |
+| --- | --- | --- |
+| `spam_verdict` | 每次 LLM 判定（群消息与普通成员的 `/spam` 举报；举报判定失败时不写） | 去重（重复投递的 update 只判定一次）与判定审计 |
+| `text` | 判定为垃圾的消息（含举报成立的消息） | 命中证据 |
+| `custom_emoji` | 判定为垃圾且含自定义表情的消息；普通成员 `/spam` 举报的、含自定义表情的消息（无论判定结果，未成立的举报只存此字段、不存正文） | 回测和调整自定义表情阈值：事后统计数量、占比和所属表情包。未成立的举报正是漏判样本，所以同样保留 |
+
+`custom_emoji` 是一个 JSON 文档（`version` 为格式版本，当前为 1）：
+
+```json
+{
+  "version": 1,
+  "count": 3,
+  "ratio": 0.6,
+  "entities": [
+    {"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "5000000000000000001", "set_name": "example_font"},
+    {"type": "custom_emoji", "offset": 2, "length": 2, "custom_emoji_id": "5000000000000000002", "set_name": ""},
+    {"type": "custom_emoji", "offset": 5, "length": 2, "custom_emoji_id": "5000000000000000003", "set_name": null}
+  ],
+  "sets": [{"name": "example_font", "title": "Example Font", "count": 1}]
+}
+```
+
+（示例中的 id 和表情包均为虚构。）`entities` 原样保留 Telegram 的 entity（`offset`、`length` 以 UTF-16 code unit 计），来自正文或媒体说明文字。`count`、`ratio` 与送给 LLM 的统计口径相同。表情包信息只取自反垃圾查询表情包时写入的共享缓存，写这条记录本身从不调用 Bot API：`set_name` 为表情包简称，`""` 表示 Telegram 确认该表情不属于任何表情包，`null` 表示未知（低于阈值没有查询过，或缓存不可用）；`sets` 列出已知的表情包、出现次数和标题（标题未缓存时为 `null`）。不含自定义表情的消息不写该字段，其余字段的写入与之前相同。群主或管理员直接执行的 `/spam`（不经 LLM）、未命中的普通群消息都不写入。
 
 ### 5.4 运行时形态
 
