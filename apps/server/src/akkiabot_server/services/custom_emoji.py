@@ -10,8 +10,9 @@ as :class:`~akkiabot_antispam.CustomEmojiContext`.
 
 Custom emoji ids and set titles practically never change, so lookups are cached
 for a long time in the shared :class:`~akkiabot_core.cache.Cache`: once warm, a
-message costs no Bot API call. Lookups are best effort: any failure leaves the
-classifier with the counts only (``resolved=False``).
+message costs no Bot API call. Lookups are best effort: when the stickers cannot be
+looked up the classifier gets the counts only (``resolved=False``); when only a
+set title cannot be fetched, the set is described by its short name.
 """
 
 from __future__ import annotations
@@ -96,7 +97,13 @@ class CustomEmojiResolver:
         self._ttl = ttl
 
     async def describe(self, api: StickerApi, stats: CustomEmojiStats) -> CustomEmojiContext:
-        """The classifier context; ``resolved=False`` when the sets could not be looked up.
+        """The classifier context.
+
+        ``resolved=False`` when the sets could not be looked up: the call (or the
+        cache) failed, or Telegram returned none of the stickers. A sticker that
+        Telegram confirms to belong to no set is resolved (and simply not
+        listed). When only a set title cannot be fetched, the set is still
+        listed by its short name (``title=None``).
 
         At most one ``getCustomEmojiStickers`` call and :data:`MAX_SETS`
         ``getStickerSet`` calls per message, none once cached.
@@ -105,6 +112,9 @@ class CustomEmojiResolver:
             set_names = await self._set_names(api, stats.ids)
         except Exception:  # best effort: the counts alone still help
             logger.warning("antispam: custom emoji lookup failed", exc_info=True)
+            return CustomEmojiContext(count=stats.count, ratio=stats.ratio, resolved=False)
+        if not any(i in set_names for i in stats.ids):
+            logger.warning("antispam: custom emoji lookup returned none of the stickers")
             return CustomEmojiContext(count=stats.count, ratio=stats.ratio, resolved=False)
         usage = Counter(set_names[i] for i in stats.ids if set_names.get(i))
         sets = [

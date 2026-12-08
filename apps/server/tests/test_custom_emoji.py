@@ -114,3 +114,19 @@ async def test_cache_failure_fails_open(caplog: pytest.LogCaptureFixture) -> Non
     assert not context.resolved
     assert (context.count, context.sets) == (2, ())
     assert "custom emoji lookup failed" in caplog.text
+
+
+async def test_no_returned_sticker_is_not_resolved() -> None:
+    """An empty (or useless) answer is a failed lookup, not "no sets"."""
+    api = FakeStickers({}, {})
+    context = await CustomEmojiResolver(MemoryCache()).describe(api, _stats("a", "b"))
+    assert not context.resolved
+    assert context.sets == ()
+
+
+async def test_stickers_outside_any_set_are_resolved() -> None:
+    api = FakeStickers({"a": None}, {})
+    context = await CustomEmojiResolver(MemoryCache()).describe(api, _stats("a", "a"))
+    assert context.resolved
+    assert context.sets == ()
+    assert api.title_calls == []

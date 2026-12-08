@@ -74,7 +74,7 @@ class CustomEmojiContext(BaseModel):
     sets: tuple[StickerSetUsage, ...] = ()
     """Sets by decreasing use (the most used ones only)."""
     resolved: bool = True
-    """``False`` when the sticker sets could not be looked up."""
+    """``False`` when the sticker sets could not be looked up (failure or no result)."""
 
 
 class SpamContext(BaseModel):

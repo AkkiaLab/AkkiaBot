@@ -341,6 +341,10 @@ def test_user_message_with_custom_emoji() -> None:
     assert user_message("x", SpamContext(sender_name="A", custom_emoji=unresolved)) == (
         "发送者名字: A\n自定义表情: 6 个，占可见字符 100%\n表情包: 未能查询\n消息内容: x"
     )
+    no_set = CustomEmojiContext(count=5, ratio=0.5)
+    assert user_message("x", SpamContext(custom_emoji=no_set)) == (
+        "自定义表情: 5 个，占可见字符 50%\n表情包: 不属于任何表情包\n消息内容: x"
+    )
 
 
 def test_default_prompt_explains_custom_emoji() -> None:

@@ -841,6 +841,42 @@ async def test_custom_emoji_lookup_failure_fails_open(
 
 
 @pytest.mark.usefixtures("members")
+async def test_custom_emoji_lookup_without_result_is_unresolved(
+    api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    """Telegram answering with no sticker is reported as a failed lookup."""
+    await group.enable()
+    failed, resolved = emoji_checks("lookup_failed"), emoji_checks("resolved")
+    api.respond("getCustomEmojiStickers", lambda _params: [])
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6))
+
+    assert llm.last()["messages"][1]["content"] == (
+        f"自定义表情: 6 个，占可见字符 100%\n表情包: 未能查询\n消息内容: {spam['text']}"
+    )
+    assert api.calls_to("getStickerSet") == []
+    assert emoji_checks("lookup_failed") == failed + 1
+    assert emoji_checks("resolved") == resolved
+
+
+@pytest.mark.usefixtures("members")
+async def test_custom_emoji_set_title_failure_keeps_the_short_name(
+    sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    sticker_api.fail("getStickerSet", "Bad Request: STICKERSET_INVALID")
+    resolved = emoji_checks("resolved")
+
+    spam = await group.say_emoji(SPAMMER_ID, *letters(6))
+
+    assert llm.last()["messages"][1]["content"] == (
+        "自定义表情: 6 个，占可见字符 100%\n"
+        f"表情包: (fixture_letters_font) 6 个\n消息内容: {spam['text']}"
+    )
+    assert emoji_checks("resolved") == resolved + 1
+
+
+@pytest.mark.usefixtures("members")
 async def test_custom_emoji_in_a_caption(
     sticker_api: FakeBotApi, llm: FakeLlm, group: Group
 ) -> None:
