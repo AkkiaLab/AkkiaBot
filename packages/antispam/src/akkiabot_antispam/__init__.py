@@ -5,9 +5,11 @@ from importlib.metadata import version
 from akkiabot_antispam.classifier import AntiSpamClassifier, ClassifierSettings, build_client
 from akkiabot_antispam.models import (
     FAIL_OPEN_ERRORS,
+    CustomEmojiContext,
     FailOpenError,
     SpamContext,
     SpamVerdict,
+    StickerSetUsage,
     Usage,
     VerdictSource,
 )
@@ -21,12 +23,14 @@ __all__ = [
     "FAIL_OPEN_ERRORS",
     "AntiSpamClassifier",
     "ClassifierSettings",
+    "CustomEmojiContext",
     "FailOpenError",
     "LangfuseTracer",
     "NullTracer",
     "Prompt",
     "SpamContext",
     "SpamVerdict",
+    "StickerSetUsage",
     "Tracer",
     "Usage",
     "VerdictSource",

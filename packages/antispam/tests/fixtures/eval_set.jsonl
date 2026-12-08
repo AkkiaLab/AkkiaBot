@@ -28,3 +28,11 @@
 {"id": "spam-13", "label": 1, "category": "ad", "text": "免费领取会员，加我拉你进福利群，名额只剩最后10个"}
 {"id": "spam-14", "label": 1, "category": "gambling", "text": "体育赛事推荐，包赢套餐，今晚世界杯稳胆，私聊获取"}
 {"id": "spam-15", "label": 1, "category": "ad", "text": "专业引流涨粉，Telegram 群拉人、频道刷量，24小时在线接单"}
+{"id": "spam-16", "label": 1, "category": "ad", "text": "🅰🅱🅲🅳🅴🅵🅶🅷🅸🅹🅺🅻🅼🅽🅾🅿", "context": {"custom_emoji": {"count": 16, "ratio": 1.0, "resolved": true, "sets": [{"name": "neon_letters_font", "title": "Neon Letters Font", "count": 16}]}}}
+{"id": "spam-17", "label": 1, "category": "ad", "text": "🔤🔤🔤🔤🔤🔤🔤🔤🔤🔤 👉", "context": {"custom_emoji": {"count": 10, "ratio": 0.91, "resolved": true, "sets": [{"name": "fancy_abc_by_example", "title": "花体字母 ABC", "count": 10}]}}}
+{"id": "spam-18", "label": 1, "category": "gambling", "text": "0️⃣1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣8️⃣9️⃣🅰🅱🅲", "context": {"custom_emoji": {"count": 13, "ratio": 1.0, "resolved": true, "sets": [{"name": "digits_font_pack", "title": "Digits Font", "count": 10}, {"name": "letters_font_pack", "title": "Letters Font", "count": 3}]}}}
+{"id": "spam-19", "label": 1, "category": "ad", "text": "看这里 ✨✨✨✨✨✨✨✨", "context": {"custom_emoji": {"count": 8, "ratio": 0.73, "resolved": true, "sets": [{"name": "cn_characters_font", "title": "中文字体表情", "count": 8}]}}}
+{"id": "ham-16", "label": 0, "category": "none", "text": "早上好😺😺😺😺😺😺😺", "context": {"custom_emoji": {"count": 7, "ratio": 0.78, "resolved": true, "sets": [{"name": "cute_cats_pack", "title": "Cute Cats", "count": 7}]}}}
+{"id": "ham-17", "label": 0, "category": "none", "text": "恭喜发版🎉🎉🎉🎉🎉🎉", "context": {"custom_emoji": {"count": 6, "ratio": 0.6, "resolved": true, "sets": [{"name": "party_animated", "title": "Party Animated", "count": 4}, {"name": "fireworks_set", "title": "Fireworks", "count": 2}]}}}
+{"id": "ham-18", "label": 0, "category": "none", "text": "❤️❤️❤️❤️❤️❤️", "context": {"custom_emoji": {"count": 6, "ratio": 1.0, "resolved": false, "sets": []}}}
+{"id": "ham-19", "label": 0, "category": "none", "text": "笑死我了🤣🤣🤣🤣🤣 这个 bug 也太离谱", "context": {"custom_emoji": {"count": 5, "ratio": 0.31, "resolved": true, "sets": [{"name": "meme_faces", "title": "Meme Faces", "count": 5}]}}}

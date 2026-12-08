@@ -12,8 +12,10 @@ import pytest
 from akkiabot_antispam import (
     AntiSpamClassifier,
     ClassifierSettings,
+    CustomEmojiContext,
     Prompt,
     SpamContext,
+    StickerSetUsage,
     Usage,
     VerdictSource,
 )
@@ -319,6 +321,32 @@ def test_user_message_without_context() -> None:
     assert user_message("hi") == "hi"
     assert user_message("hi", SpamContext()) == "hi"
     assert user_message("hi", SpamContext(sender_name="A")) == "发送者名字: A\n消息内容: hi"
+
+
+def test_user_message_with_custom_emoji() -> None:
+    emoji = CustomEmojiContext(
+        count=12,
+        ratio=0.923,
+        sets=(
+            StickerSetUsage(name="abc_font", title="ABC Font", count=10),
+            StickerSetUsage(name="untitled_set", count=2),
+        ),
+    )
+    assert user_message("🅰🅱", SpamContext(custom_emoji=emoji)) == (
+        "自定义表情: 12 个，占可见字符 92%\n"
+        "表情包: 「ABC Font」(abc_font) 10 个；(untitled_set) 2 个\n"
+        "消息内容: 🅰🅱"
+    )
+    unresolved = CustomEmojiContext(count=6, ratio=1.0, resolved=False)
+    assert user_message("x", SpamContext(sender_name="A", custom_emoji=unresolved)) == (
+        "发送者名字: A\n自定义表情: 6 个，占可见字符 100%\n表情包: 未能查询\n消息内容: x"
+    )
+
+
+def test_default_prompt_explains_custom_emoji() -> None:
+    assert DEFAULT_PROMPT_VERSION == "antispam-v2"
+    assert "自定义表情" in Prompt().base
+    assert "看我主页日入2W" in Prompt().base  # the v1 few-shot examples are kept
 
 
 async def test_long_input_is_truncated(llm: FakeLlm) -> None:

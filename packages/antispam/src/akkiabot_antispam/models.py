@@ -45,13 +45,46 @@ class SpamVerdict(BaseModel):
         return self.source is VerdictSource.FAIL_OPEN
 
 
+class StickerSetUsage(BaseModel):
+    """One sticker set the custom emoji of a message come from."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    """Short name of the set (``t.me/addemoji/<name>``)."""
+    title: str | None = None
+    """Display title; ``None`` when it could not be looked up."""
+    count: int = Field(ge=1)
+    """How many custom emoji of the message belong to this set."""
+
+
+class CustomEmojiContext(BaseModel):
+    """Custom emoji in a message.
+
+    In the text each custom emoji is only a placeholder emoji; the picture the
+    reader sees comes from a sticker set. Letter "font" sets can spell words
+    that never appear in the text, so the classifier gets these facts instead.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    count: int = Field(ge=1)
+    ratio: float = Field(ge=0.0, le=1.0)
+    """Share of the visible (non-whitespace) characters covered by custom emoji."""
+    sets: tuple[StickerSetUsage, ...] = ()
+    """Sets by decreasing use (the most used ones only)."""
+    resolved: bool = True
+    """``False`` when the sticker sets could not be looked up."""
+
+
 class SpamContext(BaseModel):
-    """Extra facts about the sender (used for ``/spam`` reports)."""
+    """Extra facts about the message and its sender."""
 
     model_config = ConfigDict(frozen=True)
 
     sender_name: str | None = None
     sender_bio: str | None = None
+    custom_emoji: CustomEmojiContext | None = None
 
 
 class Usage(BaseModel):

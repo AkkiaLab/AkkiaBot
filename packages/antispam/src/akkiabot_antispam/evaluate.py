@@ -7,7 +7,8 @@ changing the prompt or the model::
     uv run akkiabot-antispam-eval --dataset my.jsonl --concurrency 4
 
 Each line of the data set is a JSON object ``{"id", "label" (1 spam / 0 not),
-"text"}``. Fail-open verdicts (timeouts, API errors) are counted as wrong for both
+"text"}``, optionally with a ``"context"`` (:class:`SpamContext`, e.g. the custom
+emoji facts the server adds). Fail-open verdicts (timeouts, API errors) are counted as wrong for both
 classes (never as a correct "not spam"), kept out of TP/TN/FP/FN and reported
 separately, so a broken endpoint cannot look like a good prompt.
 """
@@ -32,7 +33,7 @@ from akkiabot_antispam.classifier import (
     StructuredOutput,
     build_client,
 )
-from akkiabot_antispam.models import SpamVerdict
+from akkiabot_antispam.models import SpamContext, SpamVerdict
 from akkiabot_antispam.prompts import Prompt
 
 DEFAULT_DATASET = Path("packages/antispam/tests/fixtures/eval_set.jsonl")
@@ -44,6 +45,7 @@ class Sample(BaseModel):
     id: str
     label: int
     text: str
+    context: SpamContext | None = None
 
     @property
     def is_spam(self) -> bool:
@@ -51,7 +53,7 @@ class Sample(BaseModel):
 
 
 class Classifier(Protocol):
-    async def classify(self, text: str) -> SpamVerdict: ...
+    async def classify(self, text: str, *, context: SpamContext | None = None) -> SpamVerdict: ...
 
 
 def load_dataset(path: Path) -> list[Sample]:
@@ -143,7 +145,7 @@ async def evaluate(
 
     async def run(sample: Sample) -> SpamVerdict:
         async with semaphore:
-            return await classifier.classify(sample.text)
+            return await classifier.classify(sample.text, context=sample.context)
 
     start = time.perf_counter()
     verdicts = await asyncio.gather(*(run(s) for s in samples))
