@@ -52,13 +52,24 @@ async def _run(deps: BotDeps, api: AntiSpamApi, message: GroupMessage) -> None:
 
 
 async def check_group_message(update: Update, context: Context) -> None:
-    """Text and media captions of human members (not channels / anonymous admins / bots)."""
+    """Text and media captions of human members, also when sent as a channel.
+
+    Bots, anonymous administrators and the group's linked channel posts
+    (``is_automatic_forward``) are skipped here; the linked channel's own
+    messages are recognised by the guard (it needs ``getChat``).
+    """
     message = update.message
-    if message is None or message.sender_chat is not None:
+    if message is None:
         return
-    sender = message.from_user
-    if sender is None or sender.is_bot:
+    sender_chat, sender = message.sender_chat, message.from_user
+    if sender_chat is not None:
+        if sender_chat.id == message.chat.id or message.is_automatic_forward:
+            return
+        sender_id, sender_name = sender_chat.id, sender_chat.effective_name or ""
+    elif sender is None or sender.is_bot:
         return
+    else:
+        sender_id, sender_name = sender.id, sender.full_name
     text = message.text or message.caption or ""
     if not text.strip():
         return
@@ -69,10 +80,11 @@ async def check_group_message(update: Update, context: Context) -> None:
     candidate = GroupMessage(
         chat_id=message.chat.id,
         message_id=message.message_id,
-        sender_id=sender.id,
-        sender_name=sender.full_name,
+        sender_id=sender_id,
+        sender_name=sender_name,
         text=text,
         custom_emoji=message_custom_emoji(message),
+        sender_is_channel=sender_chat is not None,
     )
     deps.background.spawn(
         _run(deps, PtbAntiSpamApi(context.bot), candidate),
