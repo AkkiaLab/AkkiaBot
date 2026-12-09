@@ -38,7 +38,7 @@ from pathlib import Path
 from scripts.release.git import Git, GitError
 from scripts.release.github import GitHub
 from scripts.release.rc import check_rc, select_baseline
-from scripts.release.seal import ALTERNATIVE_VERSIONS, verify_formal
+from scripts.release.seal import verify_formal
 from scripts.release.versions import ReleaseError
 
 MIGRATIONS_DIR = "packages/core/src/akkiabot_core/db/migrations/versions"
@@ -507,8 +507,8 @@ def release_staging(
 
     candidate = check_rc(git.state(), tag, gh.sealed_branches())
     if alternative:
-        if candidate.version not in ALTERNATIVE_VERSIONS or accept or scenarios:
-            raise ReleaseError("替代证据仅用于 v1.4.0、v1.5.0，不能与真实 Telegram 验收同用")
+        if accept or scenarios:
+            raise ReleaseError("替代证据不能与真实 Telegram 验收同用")
         if not gh.staging_ci_passed(candidate.sha, candidate.version.branch):
             raise ReleaseError(
                 "RC 的 push CI 尚未通过 Python（含 PostgreSQL、Redis 集成）和前端检查"

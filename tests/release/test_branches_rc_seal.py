@@ -180,8 +180,11 @@ def test_baseline_follows_the_lineage(repo: Repo, gh: FakeGitHub) -> None:
 
 
 def _accepted_rc(repo: Repo, gh: FakeGitHub, version: str = "v1.0.0") -> str:
-    create_release(repo.git, V(version))
-    repo.commit(f"releases/{version}", "a.txt", "a\n")
+    release = V(version)
+    if release.is_patch:
+        repo.push(repo.sha("refs/heads/master"), f"refs/tags/{release.previous_patch}")
+    create_release(repo.git, release)
+    repo.commit(release.branch, "a.txt", "a\n")
     candidate, _ = create_rc(repo.git, gh, V(version))
     gh.statuses[candidate.sha] = "success"
     return candidate.sha
@@ -257,29 +260,20 @@ def test_verify_formal_rejects_unsealed_or_moved(repo: Repo, gh: FakeGitHub) -> 
         verify_formal(repo.git, gh, "v1.0.0")
 
 
-@pytest.mark.parametrize(
-    ("version", "allowed"), [("v1.4.0", True), ("v1.5.0", True), ("v1.6.0", False)]
-)
-def test_alternative_evidence_requires_an_allowed_version(
-    repo: Repo, gh: FakeGitHub, version: str, allowed: bool
+@pytest.mark.parametrize("version", ["v1.4.0", "v1.5.0", "v1.5.1", "v1.6.0"])
+def test_alternative_evidence_allows_seal_and_formal_verification(
+    repo: Repo, gh: FakeGitHub, version: str
 ) -> None:
     sha = _accepted_rc(repo, gh, version)
     gh.statuses[sha] = "failure"
     gh.record_alternative_evidence(sha)
-    if allowed:
-        assert seal(repo.git, gh, V(version)).sha == sha
-        assert verify_formal(repo.git, gh, version).sha == sha
-        assert gh.acceptance(sha) == "failure"
-    else:
-        with pytest.raises(ReleaseError, match="staging-acceptance"):
-            seal(repo.git, gh, V(version))
-        repo.push(sha, f"refs/tags/{version}")
-        gh.sealed.add(V(version).branch)
-        with pytest.raises(ReleaseError, match="staging-acceptance"):
-            verify_formal(repo.git, gh, version)
+
+    assert seal(repo.git, gh, V(version)).sha == sha
+    assert verify_formal(repo.git, gh, version).sha == sha
+    assert gh.acceptance(sha) == "failure"
 
 
-@pytest.mark.parametrize("tag", ["v1.4.0", "v1.5.0"])
+@pytest.mark.parametrize("tag", ["v1.4.0", "v1.5.1"])
 @pytest.mark.parametrize(
     ("telegram_state", "summary_text"),
     [

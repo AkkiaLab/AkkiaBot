@@ -98,15 +98,15 @@ flowchart LR
 6. 基线：该 sha 的**祖先**中、`staging-acceptance=success` 且不被其他已验收祖先包含的最近一个（`just release baseline <sha>`）。只认祖先，补丁谱系（从旧 tag 切出）不会拿到较新常规版本的验收结果，反之亦然；不使用“全局最近一次成功”。没有已验收祖先时必须全量验收。
 7. 场景选择、跳过原因、`success` 的含义和 PEER_FLOOD/FloodWait 处理不变（`docs/e2e-acceptance.md` §6、§6.2）。区间内没有明确涉及的场景时仍按现行规则选 `commands.help` 作最小冒烟，并在发版记录中写明。
 
-#### v1.4.0 与 v1.5.0 替代验收
+#### 缺少 Telegram 登录会话时的替代验收
 
-运行机先执行 `just setup-py`，再执行 `just release deploy staging <RC tag> --alternative`（需要 Docker 组权限）。该入口先核对最新 RC 的同 SHA、同发布分支 push CI，其中 Python job（含 PostgreSQL、Redis 集成与迁移检查）和前端 job 均须成功。随后持有 staging 锁与租约完成标准部署、配置和迁移检查、同 SHA 回读与公网 `/readyz`，并检查 Mini App 首页和 captcha 路由可访问。全部通过才写入独立的 `staging-alternative-evidence=success`。
+运行机先执行 `just setup-py`，再执行 `just release deploy staging <RC tag> --alternative`（需要 Docker 组权限）。该入口先核对最新 RC 的同 SHA、同发布分支 push CI（所有发布分支推送都会运行这两项检查），其中 Python job（含 PostgreSQL、Redis 集成与迁移检查）和前端 job 均须成功。随后持有 staging 锁与租约完成标准部署、配置和迁移检查、同 SHA 回读与公网 `/readyz`，并检查 Mini App 首页和 captcha 路由可访问。全部通过才写入独立的 `staging-alternative-evidence=success`。
 
-该证据仅适用于 v1.4.0 与 v1.5.0，真实 Telegram 场景记为未验证。原有 `staging-acceptance` 状态保留，并继续作为真实差异验收的基线依据。凭替代证据封版的版本由维护者审批生产后端和前端。
+凭替代证据发布时，真实 Telegram 场景记为未验证。原有 `staging-acceptance` 状态保留，并继续作为真实差异验收的基线依据。凭替代证据封版的版本由维护者审批生产后端和前端。
 
 ### 4.2 封版（`release-seal.yml` / `just release seal vX.Y.Z`）
 
-1. 最新 RC 的 `staging-acceptance=success`（v1.4.0 与 v1.5.0 也接受上述替代证据），且等于分支 HEAD；否则不加锁、不打 tag。
+1. 最新 RC 须有 `staging-acceptance=success` 或上述替代证据，且其 SHA 等于分支 HEAD；否则不加锁、不打 tag。
 2. 把分支加入规则集 `releases 封版`（`update`、`deletion`、`non_fast_forward`，无绕过者）：GitHub 直接拒绝之后的 PR 合并和直接推送，上合机器人也无法写入。
 3. 回读：规则集包含该分支，`GET /rules/branches/<分支>` 显示规则已生效，分支 HEAD 仍等于 RC。规则未生效则失败、不打 tag；锁定期间分支被推进（竞态）则撤销锁定、不打 tag，需要新 RC。
 4. 在 RC 的同一 commit 上创建正式 tag，回读确认。tag 保护规则集禁止更新和删除 `v*` tag。

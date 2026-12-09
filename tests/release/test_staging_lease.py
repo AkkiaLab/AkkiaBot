@@ -250,15 +250,19 @@ def test_unconfirmed_frontend_run_keeps_the_lease(
     [
         ("v1.4.0", None),
         ("v1.5.0", None),
-        ("v1.5.0", "ci"),
-        ("v1.5.0", "smoke"),
-        ("v1.6.0", "version"),
+        ("v1.5.1", None),
+        ("v1.6.0", None),
+        ("v1.5.1", "ci"),
+        ("v1.5.1", "smoke"),
+        ("v1.5.1", "telegram"),
     ],
 )
 def test_alternative_evidence_requires_ci_and_staging_without_telegram(
     repo: Repo, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch, tag: str, blocked_at: str | None
 ) -> None:
     version = V(tag)
+    if version.is_patch:
+        repo.push(repo.sha("refs/heads/master"), f"refs/tags/{version.previous_patch}")
     create_release(repo.git, version)
     repo.commit(version.branch, "deploy/upgrade.sh", "#!/bin/sh\n")
     candidate, _ = create_rc(repo.git, gh, version)
@@ -287,14 +291,14 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
             example_target("staging"),
             candidate.tag,
             scenarios=None,
-            accept=False,
+            accept=blocked_at == "telegram",
             alternative=True,
             run=host,
             accept_run=lambda _: pytest.fail("真实 Telegram 验收被执行"),
         )
 
     if blocked_at:
-        errors = {"ci": "push CI", "smoke": "冒烟失败", "version": "替代证据仅用于"}
+        errors = {"ci": "push CI", "smoke": "冒烟失败", "telegram": "不能与真实 Telegram 验收同用"}
         with pytest.raises(ReleaseError, match=errors[blocked_at]):
             run()
         assert not gh.alternative_statuses
