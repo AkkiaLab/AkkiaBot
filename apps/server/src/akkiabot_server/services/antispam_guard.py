@@ -12,12 +12,20 @@ sets behind the emoji looked up and passed to the LLM, which otherwise only sees
 placeholder emoji (see :mod:`akkiabot_server.services.custom_emoji`).
 
 Members with more than ``exempt_message_count`` recorded messages are exempt
-(3 by default); administrators are never acted upon. Every verdict is
-stored in ``message_log.spam_verdict`` (the text only for hits, for auditing)
-and counted in ``antispam_verdict_total{verdict,action}``. Spam hits and
-member reports that contain custom emoji also keep their entities and sticker
-sets in ``message_log.custom_emoji`` (from the lookup cache, no extra Bot API
-call) for backtesting the custom emoji thresholds.
+(3 by default); administrators are never acted upon.
+
+Messages sent as a channel (``sender_chat``) by ordinary members are checked
+the same way under the channel id, which their messages are also logged under.
+Anonymous administrators and the group's linked channel are left alone (see
+:mod:`akkiabot_server.services.linked_channel`; when the linked channel cannot be
+looked up the message is not checked). A channel cannot be muted: on a hit it is
+banned with ``banChatSenderChat``, so it can no longer write in the group.
+
+Every verdict is stored in ``message_log.spam_verdict`` (the text only for
+hits, for auditing) and counted in ``antispam_verdict_total{verdict,action}``.
+Spam hits and member reports that contain custom emoji also keep their entities
+and sticker sets in ``message_log.custom_emoji`` (from the lookup cache, no
+extra Bot API call) for backtesting the custom emoji thresholds.
 
 ``/spam`` reports by ordinary members are judged by the LLM with the
 reported user's name and bio: spam → ban, otherwise all administrators are
@@ -61,6 +69,7 @@ from akkiabot_server.services.custom_emoji import (
     CustomEmojiStats,
     StickerApi,
 )
+from akkiabot_server.services.linked_channel import LinkedChannels, LinkedChatApi
 from akkiabot_server.services.moderation import (
     ModerationApi,
     ModerationApiError,
@@ -87,7 +96,7 @@ class AdminInfo:
     is_bot: bool = False
 
 
-class AntiSpamApi(ModerationApi, StickerApi, Protocol):
+class AntiSpamApi(ModerationApi, StickerApi, LinkedChatApi, Protocol):
     """Telegram operations used here (implemented by the bot layer).
 
     Like :class:`ModerationApi`, failures raise :class:`ModerationApiError` or
@@ -104,7 +113,9 @@ class AntiSpamApi(ModerationApi, StickerApi, Protocol):
 
     async def edit_message(self, chat_id: int, message_id: int, text: str) -> None: ...
 
-    async def get_bio(self, user_id: int) -> str | None: ...
+    async def get_bio(self, user_id: int) -> str | None:
+        """A user's bio, or a channel's description."""
+        ...
 
     async def list_admins(self, chat_id: int) -> Sequence[AdminInfo]: ...
 
@@ -114,8 +125,12 @@ def mention(name: str, user_id: int) -> str:
     return f"[{_e(name or str(user_id))}](tg://user?id={user_id})"
 
 
-def target_mention(name: str, user_id: int) -> str:
-    """MarkdownV2 mention of the handled user: only a fragment of the name is shown."""
+def target_mention(name: str, user_id: int, *, channel: bool = False) -> str:
+    """MarkdownV2 mention of the handled user: only a fragment of the name is shown.
+
+    Channels get no link (``tg://user`` only works for users)."""
+    if channel:
+        return _e(public_name(name))
     return f"[{_e(public_name(name))}](tg://user?id={user_id})"
 
 
@@ -126,9 +141,12 @@ class GroupMessage:
     chat_id: int
     message_id: int
     sender_id: int
+    """The user, or the channel for messages sent as a channel."""
     sender_name: str
     text: str
     custom_emoji: CustomEmojiStats | None = None
+    sender_is_channel: bool = False
+    """Sent as a channel other than the group itself (anonymous admins are not checked)."""
 
 
 class GuardAction(StrEnum):
@@ -141,6 +159,7 @@ class GuardAction(StrEnum):
     EXEMPT = "exempt"
     NONE = "none"
     ADMIN = "admin"
+    LINKED_CHANNEL = "linked_channel"
     REMOVED = "removed"
     FAILED = "failed"
 
@@ -151,6 +170,8 @@ class GuardOutcome:
     verdict: SpamVerdict | None = None
     deleted: bool = False
     muted: bool = False
+    banned: bool = False
+    """The channel the message was sent as got banned (channels cannot be muted)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +179,7 @@ class SpamReport:
     chat_id: int
     reporter_id: int
     target_id: int
+    """The user, or the channel for messages sent as a channel."""
     target_name: str
     message_id: int
     text: str
@@ -167,6 +189,7 @@ class SpamReport:
     custom_emoji: CustomEmojiStats | None = None
     sent_at: datetime | None = None
     """When the reported message was sent (its ``message_log`` row may be missing)."""
+    target_is_channel: bool = False
 
 
 class ReportAction(StrEnum):
@@ -222,6 +245,7 @@ class AntiSpamGuard:
         background: BackgroundTasks,
         classifier: SpamClassifier | None,
         custom_emoji: CustomEmojiResolver,
+        linked_channels: LinkedChannels,
         *,
         custom_emoji_policy: CustomEmojiPolicy = DEFAULT_CUSTOM_EMOJI_POLICY,
         exempt_message_count: int = 3,
@@ -235,6 +259,7 @@ class AntiSpamGuard:
         self._background = background
         self.classifier = classifier
         self._custom_emoji = custom_emoji
+        self._linked_channels = linked_channels
         self.custom_emoji_policy = custom_emoji_policy
         self.exempt_message_count = exempt_message_count
         self._purge_delay = purge_delay
@@ -307,6 +332,17 @@ class AntiSpamGuard:
             return GuardOutcome(GuardAction.EXEMPT)
         if self.classifier is None:
             return GuardOutcome(GuardAction.UNAVAILABLE)
+        if message.sender_is_channel:
+            try:
+                linked = await self._linked_channels.get(api, message.chat_id)
+            except (ModerationApiError, RateLimitedError):
+                count_telegram_api_error("getChat")
+                logger.warning(
+                    "antispam: linked channel lookup failed, not checking", exc_info=True
+                )
+                return GuardOutcome(GuardAction.FAILED)
+            if linked == message.sender_id:
+                return GuardOutcome(GuardAction.LINKED_CHANNEL)
 
         emoji = await self.custom_emoji_context(api, message.custom_emoji, CheckSource.MESSAGE)
         verdict = await self.classify(
@@ -324,6 +360,8 @@ class AntiSpamGuard:
             text=message.text,
             custom_emoji=await self._emoji_record(message.custom_emoji),
         )
+        if message.sender_is_channel:  # a channel is never an administrator
+            return await self._remove(api, message, verdict)
         try:
             sender = await api.get_member(message.chat_id, message.sender_id)
         except (ModerationApiError, RateLimitedError):
@@ -342,34 +380,53 @@ class AntiSpamGuard:
         )
         if deleted:
             count_moderation_action("delete")
-        muted = await self._try("restrictChatMember", api.mute(message.chat_id, message.sender_id))
-        if muted:
+        if message.sender_is_channel:
+            restrained = await self._try(
+                "banChatSenderChat", api.ban_sender_chat(message.chat_id, message.sender_id)
+            )
+            # chat_member has no dedicated value; ADMIN_BAN avoids a schema change.
+            restriction, action_label = Restriction.ADMIN_BAN, "ban"
+        else:
+            restrained = await self._try(
+                "restrictChatMember", api.mute(message.chat_id, message.sender_id)
+            )
+            restriction, action_label = Restriction.SPAM_MUTE, "mute"
+        if restrained:
             async with session_scope(self._session_factory) as session:
                 await ChatMemberRepository(session).set_restriction(
-                    message.chat_id, message.sender_id, Restriction.SPAM_MUTE
+                    message.chat_id, message.sender_id, restriction
                 )
-            count_moderation_action("mute")
+            count_moderation_action(action_label)
         self._background.spawn(
             self._purge_later(api, message.chat_id, message.sender_id),
             name=f"antispam:purge:{message.chat_id}:{message.sender_id}",
         )
-        await self._notify(api, message, deleted=deleted, muted=muted)
-        action = GuardAction.REMOVED if deleted or muted else GuardAction.FAILED
-        return GuardOutcome(action, verdict, deleted=deleted, muted=muted)
+        await self._notify(api, message, deleted=deleted, restrained=restrained)
+        action = GuardAction.REMOVED if deleted or restrained else GuardAction.FAILED
+        channel = message.sender_is_channel
+        return GuardOutcome(
+            action,
+            verdict,
+            deleted=deleted,
+            muted=restrained and not channel,
+            banned=restrained and channel,
+        )
 
     async def _notify(
-        self, api: AntiSpamApi, message: GroupMessage, *, deleted: bool, muted: bool
+        self, api: AntiSpamApi, message: GroupMessage, *, deleted: bool, restrained: bool
     ) -> None:
+        channel = message.sender_is_channel
+        restrain = "封禁频道" if channel else "禁言"
         actions = [
             "删除消息" if deleted else "删除消息失败",
-            "禁言" if muted else "禁言失败",
+            restrain if restrained else f"{restrain}失败",
         ]
         text = (
-            _e("[Anti SPAM]\n内容命中反垃圾策略\n用户：")
-            + target_mention(message.sender_name, message.sender_id)
+            _e(f"[Anti SPAM]\n内容命中反垃圾策略\n{'频道' if channel else '用户'}：")
+            + target_mention(message.sender_name, message.sender_id, channel=channel)
             + _e(f"\n动作：{'、'.join(actions)}")
         )
-        if not (deleted and muted):
+        if not (deleted and restrained):
             text += _e("\n请确认机器人具有删除消息和封禁成员权限。")
         try:
             notice_id = await api.send_message(message.chat_id, text)
@@ -488,7 +545,9 @@ class AntiSpamGuard:
             custom_emoji=await self._emoji_record(report.custom_emoji),
             report=report,
         )
-        target = target_mention(report.target_name, report.target_id)
+        target = target_mention(
+            report.target_name, report.target_id, channel=report.target_is_channel
+        )
         try:
             result = await self._moderation.ban(
                 api,
@@ -497,6 +556,7 @@ class AntiSpamGuard:
                 by=report.bot_id,
                 restriction=Restriction.ADMIN_BAN,
                 extra_message_ids=[report.message_id],
+                sender_chat=report.target_is_channel,
             )
         except (ModerationApiError, RateLimitedError):
             logger.warning("antispam: ban after report failed", exc_info=True)

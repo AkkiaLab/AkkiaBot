@@ -32,8 +32,11 @@ from akkiabot_server.services.llm import build_llm
 from akkiabot_server.testing import (
     BOT_ID,
     BOT_USER,
+    CHANNEL_BOT_USER,
     FakeBotApi,
     UpdateFactory,
+    chat_full_info,
+    chat_responder,
     member_responder,
     metric_value,
 )
@@ -418,16 +421,16 @@ async def test_media_caption_is_checked(
     assert len(api.calls_to("restrictChatMember")) == 1
 
 
-async def test_channels_bots_and_empty_messages_are_skipped(
+async def test_anonymous_admins_linked_posts_bots_and_empty_messages_are_skipped(
     runtime: Runtime, llm: FakeLlm, group: Group
 ) -> None:
     await group.enable()
-    channel = {"id": -100777, "type": "channel", "title": "Ch"}
-    await group.process(
-        group.updates.message(
-            "buy now", chat=group.chat, from_user=group.user(SPAMMER_ID), sender_chat=channel
+    anonymous_admin = {"sender_chat": group.chat}
+    linked_post = {"sender_chat": LINKED_CHANNEL, "is_automatic_forward": True}
+    for fields in (anonymous_admin, linked_post):
+        await group.process(
+            group.updates.message("buy now", chat=group.chat, from_user=CHANNEL_BOT_USER, **fields)
         )
-    )
     await group.process(group.updates.message("buy now", chat=group.chat, from_user=BOT_USER))
     sticker = {
         "file_id": "s",
@@ -1108,3 +1111,130 @@ async def test_reported_plain_text_without_a_log_row_stays_unrecorded(
 
     async with session_scope(runtime.session_factory) as session:
         assert await MessageLogRepository(session).get(CHAT, target["message_id"]) is None
+
+
+# ------------------------------------------------------- channel identities
+
+LINKED_CHANNEL = {"id": -100555, "type": "channel", "title": "Our Channel"}
+SPAM_CHANNEL = {"id": -100777, "type": "channel", "title": "Spam*Channel"}
+
+
+@pytest.fixture
+def chats(api: FakeBotApi) -> None:
+    """``getChat``: the group (with its linked channel) and the spam channel."""
+    api.respond(
+        "getChat",
+        chat_responder(
+            {
+                CHAT: chat_full_info(CHAT, title="Group", linked_chat_id=LINKED_CHANNEL["id"]),
+                SPAM_CHANNEL["id"]: chat_full_info(
+                    SPAM_CHANNEL["id"], "channel", title="Spam*Channel", description="福利群看简介"
+                ),
+            }
+        ),
+    )
+
+
+async def _as_channel(
+    group: Group, sender_chat: dict[str, Any], text: str | None = "buy now", **fields: Any
+) -> dict[str, Any]:
+    update = group.updates.message(
+        text, chat=group.chat, from_user=CHANNEL_BOT_USER, sender_chat=sender_chat, **fields
+    )
+    await group.process(update)
+    assert update.message is not None
+    return update.message.to_dict()
+
+
+@pytest.mark.usefixtures("members", "chats")
+async def test_channel_identity_custom_emoji_spam_bans_the_channel(
+    runtime: Runtime, sticker_api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    earlier = await _as_channel(group, SPAM_CHANNEL, "大家好")  # checked, not spam
+    sticker_api.clear()
+    removed = verdicts("removed", "spam")
+    llm.queue(verdict_json(True, "ad"))
+
+    spam = await _as_channel(group, SPAM_CHANNEL, **with_custom_emoji(*letters(8)))
+
+    assert llm.last()["messages"][1]["content"].startswith("自定义表情: 8 个")
+    bans = sticker_api.calls_to("banChatSenderChat")
+    assert [int(p["sender_chat_id"]) for p in bans] == [SPAM_CHANNEL["id"]]
+    assert sticker_api.calls_to("restrictChatMember") == []
+    assert sticker_api.calls_to("getChatMember") == []  # a channel is never an admin
+    # The message, then (delayed) the logged history, then (delayed) the notice.
+    assert deleted_ids(sticker_api) == sorted(
+        [spam["message_id"], earlier["message_id"], spam["message_id"], 10_000]
+    )
+    notice = sticker_api.calls_to("sendMessage")[0]["text"]
+    assert notice == "\\[Anti SPAM\\]\n内容命中反垃圾策略\n频道：Sp…el\n动作：删除消息、封禁频道"
+    async with session_scope(runtime.session_factory) as session:
+        row = await MessageLogRepository(session).get(CHAT, spam["message_id"])
+        assert row is not None
+        assert row.user_id == SPAM_CHANNEL["id"]
+        assert row.spam_verdict is not None
+        assert row.custom_emoji is not None
+        member = await ChatMemberRepository(session).get(CHAT, SPAM_CHANNEL["id"])
+        assert member is not None
+        assert member.restriction is Restriction.ADMIN_BAN
+    assert verdicts("removed", "spam") == removed + 1
+
+
+@pytest.mark.usefixtures("members", "chats")
+async def test_channel_identities_are_exempt_after_n_messages(
+    runtime: Runtime, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    for i in range(5):
+        await _as_channel(group, SPAM_CHANNEL, f"message {i}")
+    assert len(llm.requests) == 3
+
+
+@pytest.mark.usefixtures("members", "chats")
+async def test_linked_channel_is_not_checked(
+    runtime: Runtime, api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    linked = verdicts("linked_channel", "skipped")
+    llm.queue(verdict_json(True))
+    await _as_channel(group, LINKED_CHANNEL)
+    await _as_channel(group, LINKED_CHANNEL)
+    assert llm.requests == []
+    assert len(api.calls_to("getChat")) == 1  # cached
+    assert api.calls_to("banChatSenderChat") == []
+    assert verdicts("linked_channel", "skipped") == linked + 2
+
+
+@pytest.mark.usefixtures("members")
+async def test_channel_identity_is_not_checked_when_the_linked_channel_is_unknown(
+    runtime: Runtime, api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    await group.enable()
+    api.fail("getChat", "Bad Request: chat not found")
+    llm.queue(verdict_json(True))
+    await _as_channel(group, SPAM_CHANNEL)
+    assert llm.requests == []
+    assert api.calls_to("deleteMessages") == []
+    assert api.calls_to("banChatSenderChat") == []
+
+
+@pytest.mark.usefixtures("members", "chats")
+async def test_member_report_of_a_channel_identity(
+    runtime: Runtime, api: FakeBotApi, llm: FakeLlm, group: Group
+) -> None:
+    api.respond("getChatAdministrators", lambda _params: [])
+    target = await _as_channel(group, SPAM_CHANNEL, "看我主页日入2W")
+    api.clear()
+    llm.queue(verdict_json(True, "ad"))
+
+    await _report(group, MEMBER_ID, target)
+
+    assert llm.last()["messages"][1]["content"] == (
+        "发送者名字: Spam*Channel\n发送者简介: 福利群看简介\n消息内容: 看我主页日入2W"
+    )
+    bans = api.calls_to("banChatSenderChat")
+    assert [int(p["sender_chat_id"]) for p in bans] == [SPAM_CHANNEL["id"]]
+    assert api.calls_to("banChatMember") == []
+    (edit,) = api.calls_to("editMessageText")
+    assert edit["text"] == "举报成立：判定为垃圾信息，已封禁 Sp…el，删除了 1 条消息。"

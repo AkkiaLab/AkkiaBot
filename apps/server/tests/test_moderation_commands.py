@@ -12,9 +12,12 @@ from akkiabot_server.runtime import Runtime
 from akkiabot_server.services.chat_settings import Toggle
 from akkiabot_server.testing import (
     BOT_USER,
+    CHANNEL_BOT_USER,
     ApiError,
     FakeBotApi,
     UpdateFactory,
+    chat_full_info,
+    chat_responder,
     member_responder,
     metric_value,
 )
@@ -209,24 +212,117 @@ async def test_ban_requires_a_reply(
     assert api.calls_to("getChatMember") == []
 
 
-async def test_ban_rejects_the_bot_itself_and_channels(
+async def test_ban_rejects_the_bot_itself(
     runtime: Runtime, api: FakeBotApi, group: Group, members: dict[int, dict[str, Any]]
 ) -> None:
     bot_message = group.updates.message_dict(chat=group.chat, from_user=BOT_USER, text="hi")
     await runtime.application.process_update(
         group.command("/ban", by=OWNER_ID, reply_to=bot_message)
     )
-    channel_post = group.said(TARGET_ID) | {
-        "sender_chat": {"id": -100777, "type": "channel", "title": "Ch"}
-    }
-    await runtime.application.process_update(
-        group.command("/ban", by=OWNER_ID, reply_to=channel_post)
-    )
-    assert api.sent_texts() == [
-        "不能对机器人自己执行此操作。",
-        "无法对频道或匿名管理员的消息执行此操作。",
-    ]
+    assert api.sent_texts() == ["不能对机器人自己执行此操作。"]
     assert api.calls_to("banChatMember") == []
+
+
+# ------------------------------------------------------- channel identities
+
+LINKED_CHANNEL = {"id": -100555, "type": "channel", "title": "Our Channel"}
+SPAM_CHANNEL = {"id": -100777, "type": "channel", "title": "Spam*Channel"}
+
+
+def _as(group: Group, sender_chat: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """A message sent in the group as ``sender_chat`` (``from`` is a placeholder bot)."""
+    return group.updates.message_dict(
+        chat=group.chat,
+        from_user=CHANNEL_BOT_USER,
+        text="buy now",
+        sender_chat=sender_chat,
+        **fields,
+    )
+
+
+@pytest.fixture
+def linked(api: FakeBotApi) -> None:
+    api.respond(
+        "getChat",
+        chat_responder(
+            {CHAT: chat_full_info(CHAT, title="Group", linked_chat_id=LINKED_CHANNEL["id"])}
+        ),
+    )
+
+
+@pytest.mark.usefixtures("members", "linked")
+async def test_anonymous_admins_and_the_linked_channel_are_never_targets(
+    runtime: Runtime, api: FakeBotApi, group: Group
+) -> None:
+    targets = [
+        _as(group, group.chat),  # anonymous administrator
+        _as(group, LINKED_CHANNEL, is_automatic_forward=True),  # channel post
+        _as(group, LINKED_CHANNEL),  # written as the linked channel
+    ]
+    for target in targets:
+        await runtime.application.process_update(
+            group.command("/ban", by=OWNER_ID, reply_to=target)
+        )
+    assert api.sent_texts() == ["无法对匿名管理员或本群关联频道的消息执行此操作。"] * 3
+    assert api.calls_to("banChatSenderChat") == []
+    assert api.calls_to("banChatMember") == []
+
+
+@pytest.mark.usefixtures("members", "linked")
+async def test_ban_of_a_channel_identity(runtime: Runtime, api: FakeBotApi, group: Group) -> None:
+    posted = []
+    for text in ("spam 1", "spam 2"):
+        update = group.updates.message(
+            text, chat=group.chat, from_user=CHANNEL_BOT_USER, sender_chat=SPAM_CHANNEL
+        )
+        await runtime.application.process_update(update)
+        assert update.message is not None
+        posted.append(update.message.to_dict())
+    api.clear()
+
+    await runtime.application.process_update(
+        group.command("/ban", by=OWNER_ID, reply_to=posted[-1])
+    )
+
+    bans = api.calls_to("banChatSenderChat")
+    assert [int(p["sender_chat_id"]) for p in bans] == [SPAM_CHANNEL["id"]]
+    assert api.calls_to("banChatMember") == []
+    assert _deleted_ids(api) == sorted(m["message_id"] for m in posted)
+    [receipt] = api.sent_texts()
+    assert "已被封禁，删除了 2 条消息。" in receipt
+    assert "tg://user" not in receipt
+    async with session_scope(runtime.session_factory) as session:
+        member = await ChatMemberRepository(session).get(CHAT, SPAM_CHANNEL["id"])
+    assert member is not None
+    assert member.restriction is Restriction.ADMIN_BAN
+
+
+@pytest.mark.usefixtures("members", "linked")
+async def test_channel_identity_rules(runtime: Runtime, api: FakeBotApi, group: Group) -> None:
+    await runtime.application.process_update(
+        group.updates.message("hi", chat=group.chat, from_user=group.updates.user(OWNER_ID))
+    )
+    await runtime.deps.chat_settings.set_toggle(CHAT, Toggle.WARN, True)
+    target = _as(group, SPAM_CHANNEL)
+    await runtime.application.process_update(group.command("/ban", by=MEMBER_ID, reply_to=target))
+    await runtime.application.process_update(group.command("/warn", by=OWNER_ID, reply_to=target))
+    assert api.sent_texts() == [
+        "你没有权限封禁成员：仅群主或具有封禁成员权限的管理员可用。",
+        "无法警告频道身份，请使用 /ban 封禁该频道。",
+    ]
+    assert api.calls_to("banChatSenderChat") == []
+
+
+@pytest.mark.usefixtures("members")
+async def test_channel_identity_is_left_alone_when_the_linked_channel_is_unknown(
+    runtime: Runtime, api: FakeBotApi, group: Group
+) -> None:
+    api.fail("getChat", "Bad Request: chat not found")
+    await runtime.application.process_update(
+        group.command("/ban", by=OWNER_ID, reply_to=_as(group, SPAM_CHANNEL))
+    )
+    assert api.sent_texts() == ["获取成员信息失败，请稍后再试。"]
+    assert api.calls_to("banChatSenderChat") == []
 
 
 async def test_anonymous_admin_is_asked_to_reveal(

@@ -35,6 +35,13 @@ BOT_USER: dict[str, Any] = {
     "can_read_all_group_messages": True,
     "supports_inline_queries": False,
 }
+CHANNEL_BOT_USER: dict[str, Any] = {
+    "id": 136817688,
+    "is_bot": True,
+    "first_name": "Channel",
+    "username": "Channel_Bot",
+}
+"""The placeholder ``from`` of messages sent in a group as a channel (``sender_chat``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +413,36 @@ class UpdateFactory:
                 "message": message,
             }
         )
+
+
+def chat_full_info(chat_id: int, chat_type: str = "supergroup", **fields: Any) -> dict[str, Any]:
+    """A ``ChatFullInfo`` (``getChat`` result) with the required fields filled in."""
+    return {
+        "id": chat_id,
+        "type": chat_type,
+        "accent_color_id": 0,
+        "max_reaction_count": 0,
+        "accepted_gift_types": {
+            "unlimited_gifts": False,
+            "limited_gifts": False,
+            "unique_gifts": False,
+            "premium_subscription": False,
+            "gifts_from_channels": False,
+        },
+        **fields,
+    }
+
+
+def chat_responder(chats: dict[int, dict[str, Any]]) -> Responder:
+    """``getChat`` responder: ``{chat_id: ChatFullInfo dict}``; unknown chats are not found."""
+
+    def respond(params: dict[str, Any]) -> Any:
+        chat = chats.get(int(params["chat_id"]))
+        if chat is None:
+            raise ApiError("Bad Request: chat not found")
+        return copy.deepcopy(chat)
+
+    return respond
 
 
 def member_responder(members: dict[int, dict[str, Any]]) -> Responder:

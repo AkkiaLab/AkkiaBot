@@ -17,6 +17,7 @@ from akkiabot_server.services.captcha import CaptchaService
 from akkiabot_server.services.chat_settings import ChatSettingsService
 from akkiabot_server.services.chats import ChatDirectory
 from akkiabot_server.services.ip_lookup import IpLookupService
+from akkiabot_server.services.linked_channel import LinkedChannels
 from akkiabot_server.services.message_log import MessageRecorder
 from akkiabot_server.services.moderation import ModerationService
 from akkiabot_server.services.rate_limit import RateLimiter
@@ -53,6 +54,8 @@ class BotDeps:
     antispam: AntiSpamGuard
     spam_reports: RateLimiter
     """Per-user limit of ``/spam`` reports by ordinary members (LLM cost)."""
+    linked_channels: LinkedChannels
+    """Each group's linked channel, never acted upon (see ``sender_chat``)."""
     start_handlers: dict[str, StartRoute] = field(default_factory=dict)
 
     def on_start(self, kind: str, handler: StartHandler, *, reusable: bool = False) -> None:
