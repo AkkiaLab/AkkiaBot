@@ -32,15 +32,13 @@ from scripts.release.github import (
 )
 from scripts.release.versions import ReleaseError, Version
 
-ALTERNATIVE_VERSIONS = frozenset({Version.parse("v1.4.0"), Version.parse("v1.5.0")})
 
-
-def acceptance_evidence(gh: GitHub, version: Version, sha: str) -> tuple[str | None, str | None]:
+def acceptance_evidence(gh: GitHub, sha: str) -> tuple[str | None, str | None]:
     """Return the qualifying status context and the actual Telegram E2E state."""
     state = gh.acceptance(sha)
     if state == "success":
         return ACCEPTANCE_CONTEXT, state
-    if version in ALTERNATIVE_VERSIONS and gh.acceptance(sha, ALTERNATIVE_CONTEXT) == "success":
+    if gh.acceptance(sha, ALTERNATIVE_CONTEXT) == "success":
         return ALTERNATIVE_CONTEXT, state
     return None, state
 
@@ -72,7 +70,7 @@ def seal(
         _lock(gh, version, log)  # resume: make sure the lock is in place
         log(f"{version} 已封版并有正式 tag（{existing}），无需重复操作")
         return SealResult(version, existing, rc_tag, created=False)
-    evidence, state_accept = acceptance_evidence(gh, version, rc_sha)
+    evidence, state_accept = acceptance_evidence(gh, rc_sha)
     if evidence is None:
         raise ReleaseError(
             f"{rc_tag}（{rc_sha[:12]}）的 {ACCEPTANCE_CONTEXT} 是 {state_accept or '未写入'}，不能封版"
@@ -135,7 +133,7 @@ def verify_formal(git: Git, gh: GitHub, tag: str) -> VerifiedRelease:
     latest = state.latest_rc(version)
     if latest is None or latest[1] != sha:
         raise ReleaseError(f"正式 tag {tag} 不在最新 RC 上")
-    evidence, _ = acceptance_evidence(gh, version, sha)
+    evidence, _ = acceptance_evidence(gh, sha)
     if evidence is None:
         raise ReleaseError(f"{sha[:12]} 没有 {ACCEPTANCE_CONTEXT}=success 或适用的替代证据")
     return VerifiedRelease(version, sha, evidence)

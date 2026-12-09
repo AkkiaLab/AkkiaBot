@@ -165,7 +165,7 @@ def run_window(
         report.failed = True
         report.lines.append(f"停止：{exc}")
         return report
-    evidence, acceptance = acceptance_evidence(gh, target, candidate.sha)
+    evidence, acceptance = acceptance_evidence(gh, candidate.sha)
     if evidence is None:
         report.failed = True
         report.lines.append(
