@@ -27,7 +27,7 @@ SPAM_DOCS = (
     f"用法：{SPAM_USAGE}\n"
     "群主或具有封禁成员权限的管理员使用时，直接封禁被回复消息的发送者并删除其历史消息；\n"
     "普通成员使用时，由机器人结合对方的名字、简介和消息内容判定：是垃圾信息则封禁，"
-    "否则通知全部管理员人工审核。不能举报管理员。"
+    "否则通知全部管理员人工审核。以频道身份发送的消息按该频道判定和封禁。不能举报管理员。"
 )
 PROTECTED = "无法举报管理员或群主。"
 SELF_REPORT = "不能举报自己。"
@@ -70,13 +70,14 @@ async def spam_command(update: Update, context: Context) -> str | None:
         chat_id=request.chat_id,
         reporter_id=request.actor.id,
         target_id=request.target.id,
-        target_name=request.target.full_name,
+        target_name=request.target.name,
         message_id=target_message.message_id,
         text=target_message.text or target_message.caption or NO_TEXT,
         status_message_id=status.message_id,
         bot_id=context.bot.id,
         custom_emoji=message_custom_emoji(target_message),
         sent_at=target_message.date,
+        target_is_channel=request.target.is_channel,
     )
     deps.background.spawn(
         _run(deps, PtbAntiSpamApi(context.bot), report),

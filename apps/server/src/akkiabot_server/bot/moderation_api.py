@@ -75,6 +75,14 @@ class PtbModerationApi:
         except TelegramError as exc:
             raise ModerationApiError(str(exc)) from exc
 
+    async def ban_sender_chat(self, chat_id: int, sender_chat_id: int) -> None:
+        with translate_errors():
+            await self._bot.ban_chat_sender_chat(chat_id, sender_chat_id)
+
+    async def get_linked_chat_id(self, chat_id: int) -> int | None:
+        with translate_errors():
+            return (await self._bot.get_chat(chat_id)).linked_chat_id
+
     async def delete_messages(self, chat_id: int, message_ids: Sequence[int]) -> None:
         try:
             await self._bot.delete_messages(chat_id, message_ids)
@@ -124,12 +132,14 @@ class PtbAntiSpamApi(PtbModerationApi):
             raise ModerationApiError(str(exc)) from exc
 
     async def get_bio(self, user_id: int) -> str | None:
+        """A user's bio, or a channel's description (channel ids are negative)."""
         try:
-            return (await self._bot.get_chat(user_id)).bio
+            info = await self._bot.get_chat(user_id)
         except RetryAfter as exc:
             raise RateLimitedError(_retry_after(exc)) from exc
         except TelegramError as exc:
             raise ModerationApiError(str(exc)) from exc
+        return info.bio if info.bio is not None else info.description
 
     async def list_admins(self, chat_id: int) -> Sequence[AdminInfo]:
         try:

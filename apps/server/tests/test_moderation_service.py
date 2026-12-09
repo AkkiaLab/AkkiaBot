@@ -79,6 +79,7 @@ def test_non_members_are_neither_moderators_nor_protected(role: MemberRole) -> N
 @dataclass
 class FakeApi:
     banned: list[tuple[int, int]] = field(default_factory=list)
+    banned_channels: list[tuple[int, int]] = field(default_factory=list)
     deleted: list[list[int]] = field(default_factory=list)
     ban_errors: list[Exception] = field(default_factory=list)
     delete_errors: dict[int, list[Exception]] = field(default_factory=dict)
@@ -93,6 +94,9 @@ class FakeApi:
         if self.ban_errors:
             raise self.ban_errors.pop(0)
         self.banned.append((chat_id, user_id))
+
+    async def ban_sender_chat(self, chat_id: int, sender_chat_id: int) -> None:
+        self.banned_channels.append((chat_id, sender_chat_id))
 
     async def delete_messages(self, chat_id: int, message_ids: Sequence[int]) -> None:
         assert len(message_ids) <= 100
@@ -175,6 +179,22 @@ async def test_ban_purges_history_in_limited_batches(
     assert await _logged(runtime.session_factory, ADMIN) == [10_000]
     assert metric_value("akkiabot_moderation_actions_total", action="ban") == bans + 1
     assert metric_value("akkiabot_moderation_actions_total", action="delete") == deletes + 251
+
+
+async def test_ban_of_a_channel_identity(runtime: Runtime, service: ModerationService) -> None:
+    channel = -1009990001
+    await _setup_chat(runtime.session_factory)
+    async with session_scope(runtime.session_factory) as session:
+        await MessageLogRepository(session).add(CHAT, 7, user_id=channel)
+    api = FakeApi()
+
+    result = await service.ban(api, CHAT, channel, by=ADMIN, sender_chat=True)
+
+    assert api.banned == []
+    assert api.banned_channels == [(CHAT, channel)]
+    assert api.deleted == [[7]]
+    assert result.purge.deleted == 1
+    assert await _logged(runtime.session_factory, ADMIN) == [10_000]
 
 
 async def test_purge_backs_off_on_rate_limit_and_keeps_failed_rows(

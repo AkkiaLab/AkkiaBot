@@ -50,6 +50,7 @@ from akkiabot_server.services.chat_settings import ChatSettingsService
 from akkiabot_server.services.chats import ChatDirectory
 from akkiabot_server.services.custom_emoji import CustomEmojiPolicy, CustomEmojiResolver
 from akkiabot_server.services.ip_lookup import build_ip_lookup
+from akkiabot_server.services.linked_channel import LinkedChannels
 from akkiabot_server.services.llm import LlmComponents, build_llm
 from akkiabot_server.services.message_log import MessageRecorder
 from akkiabot_server.services.moderation import ModerationService
@@ -158,6 +159,7 @@ class Runtime:
         if llm is None:
             llm = build_llm(settings, release=release_name())
         moderation = ModerationService(session_factory, chat_settings)
+        linked_channels = LinkedChannels(cache)
         background = BackgroundTasks()
         antispam = settings.antispam
         deps = BotDeps(
@@ -186,6 +188,7 @@ class Runtime:
                 background,
                 llm.classifier,
                 CustomEmojiResolver(cache, ttl=antispam.custom_emoji_cache_ttl),
+                linked_channels,
                 custom_emoji_policy=CustomEmojiPolicy(
                     antispam.custom_emoji_min_count, antispam.custom_emoji_min_ratio
                 ),
@@ -194,6 +197,7 @@ class Runtime:
                 notice_ttl=antispam.notice_ttl,
             ),
             spam_reports=RateLimiter(antispam.report_rate_limit, antispam.report_rate_window),
+            linked_channels=linked_channels,
         )
         application = build_application(
             deps,
