@@ -312,9 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scenarios", help="staging：差异验收场景（逗号分隔）")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--accept", action="store_true", help="staging：部署后在同一把锁内执行验收")
-    modes.add_argument(
-        "--alternative", action="store_true", help="staging：核对并写入 v1.4.0、v1.5.0 的替代证据"
-    )
+    modes.add_argument("--alternative", action="store_true", help="staging：核对并写入替代证据")
     return parser
 
 

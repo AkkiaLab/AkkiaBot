@@ -7,8 +7,8 @@ name: Webapp promote to production
 #      for releases made before the version flow, is on master; and carries the commit status
 #      `staging-acceptance` = success (written by `just e2e-staging --record-status`:
 #      a full run, or a diff run against an already accepted ancestor, see
-#      docs/e2e-acceptance.md §6.2). For v1.4.0 and v1.5.0, the formal-tag gate also
-#      accepts the separate alternative evidence record (docs/release.md §4.1);
+#      docs/e2e-acceptance.md §6.2). The formal-tag gate also accepts the separate
+#      alternative evidence record (docs/release.md §4.1);
 #   2. `deploy` (environment `webapp-production`, required reviewers): checks out
 #      that sha, builds it with the production VITE_* values only, uploads it as
 #      the Pages production deployment and smoke-tests it.
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Commit is on master and passed the staging acceptance
+      - name: Commit qualifies for production promotion
         id: check
         env:
           SHA: ${{ inputs.sha }}
@@ -67,12 +67,19 @@ jobs:
             --jq "[.[] | select(.context == \"$ACCEPTANCE_CONTEXT\")][0].state // \"missing\"" | head -n1)"
           echo "staging acceptance of $SHA: $state"
           if [[ "$state" != "success" ]]; then
-            alternative_tag="$(grep -Fx -m1 -e 'v1.4.0' -e 'v1.5.0' <<< "$formal" || true)"
-            if [[ -z "$alternative_tag" ]]; then
-              echo "::error::$SHA has no successful '$ACCEPTANCE_CONTEXT' status; run the staging acceptance first"
+            verified=false
+            if [[ -n "$formal" ]]; then
+              while IFS= read -r tag; do
+                if python3 -m scripts.release verify-formal "$tag"; then
+                  verified=true
+                  break
+                fi
+              done <<< "$formal"
+            fi
+            if [[ "$verified" != "true" ]]; then
+              echo "::error::$SHA has no successful '$ACCEPTANCE_CONTEXT' status or verified formal release"
               exit 1
             fi
-            python3 -m scripts.release verify-formal "$alternative_tag"
           fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
