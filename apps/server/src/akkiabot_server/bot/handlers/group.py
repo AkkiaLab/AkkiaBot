@@ -18,13 +18,20 @@ logger = logging.getLogger(__name__)
 
 def to_incoming(message: Message, *, is_service: bool) -> IncomingMessage:
     sender = message.from_user
+    sender_id, sender_is_bot = (sender.id, sender.is_bot) if sender else (None, False)
+    if message.sender_chat is not None:
+        # Sent as a channel: ``from`` is a placeholder bot account. Logged under
+        # the channel id, so spam handling can purge it; anonymous administrators
+        # (the group itself) are not logged.
+        own = message.sender_chat.id == message.chat.id
+        sender_id, sender_is_bot = (None if own else message.sender_chat.id), False
     return IncomingMessage(
         chat_id=message.chat.id,
         chat_type=message.chat.type,
         chat_title=message.chat.title,
         message_id=message.message_id,
-        sender_id=sender.id if sender else None,
-        sender_is_bot=bool(sender and sender.is_bot),
+        sender_id=sender_id,
+        sender_is_bot=sender_is_bot,
         is_service=is_service,
         date=message.date,
     )

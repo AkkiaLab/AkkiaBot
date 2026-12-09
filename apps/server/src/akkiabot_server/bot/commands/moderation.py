@@ -1,4 +1,9 @@
-"""``/ban`` and ``/warn``: used as a reply, by the owner or admins allowed to ban."""
+"""``/ban`` and ``/warn``: used as a reply, by the owner or admins allowed to ban.
+
+The replied message may have been sent as a channel by an ordinary member:
+``/ban`` (and ``/spam``) then ban that channel identity (``banChatSenderChat``).
+Anonymous administrators and the group's linked channel are never targets.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ from akkiabot_server.services.chats import GROUP_TYPES
 from akkiabot_server.services.moderation import (
     Authorization,
     MemberInfo,
+    MemberRole,
     ModerationApiError,
     RateLimitedError,
     WarnDisabledError,
@@ -29,7 +35,8 @@ _e = escape_markdown_v2
 
 BAN_USAGE = "/ban（回复要封禁的成员的消息）"
 BAN_DOCS = (
-    f"用法：{BAN_USAGE}\n封禁被回复消息的发送者，并删除机器人记录的该成员的历史消息。\n"
+    f"用法：{BAN_USAGE}\n封禁被回复消息的发送者，并删除机器人记录的该成员的历史消息；"
+    "以频道身份发送的消息则封禁该频道身份。\n"
     "仅群主或具有封禁成员权限的管理员可用，不能作用于管理员。"
 )
 WARN_USAGE = "/warn（回复要警告的成员的消息）"
@@ -40,7 +47,8 @@ WARN_DOCS = (
 
 GROUP_ONLY = "请在群组中使用此命令。"
 ANONYMOUS_ACTOR = "匿名管理员无法使用此命令，请先关闭匿名身份再试。"
-UNSUPPORTED_TARGET = "无法对频道或匿名管理员的消息执行此操作。"
+UNSUPPORTED_TARGET = "无法对匿名管理员或本群关联频道的消息执行此操作。"
+CHANNEL_WARN = "无法警告频道身份，请使用 /ban 封禁该频道。"
 SELF_TARGET = "不能对机器人自己执行此操作。"
 LOOKUP_FAILED = "获取成员信息失败，请稍后再试。"
 WARN_DISABLED = "请先通过 /config 开启警告功能。"
@@ -73,11 +81,24 @@ async def report_done(message: Message, text: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class Target:
+    """Who a command acts on: a user, or a channel identity (negative id)."""
+
+    id: int
+    name: str
+    is_channel: bool = False
+
+    @classmethod
+    def user(cls, user: User) -> Target:
+        return cls(user.id, user.full_name)
+
+
+@dataclass(frozen=True, slots=True)
 class Request:
     message: Message
     chat_id: int
     actor: User
-    target: User
+    target: Target
     target_message: Message
     actor_info: MemberInfo
     target_info: MemberInfo
@@ -101,22 +122,40 @@ async def resolve(update: Update, context: Context, verb: str, usage: str) -> Re
     if message.sender_chat is not None:
         await reply(message, ANONYMOUS_ACTOR)
         return "anonymous"
-    target = target_message.from_user
-    if target_message.sender_chat is not None or target is None:
+    sender_chat, user = target_message.sender_chat, target_message.from_user
+    if sender_chat is None and user is None:
         await reply(message, UNSUPPORTED_TARGET)
         return "unsupported_target"
-    if target.id == context.bot.id:
+    if sender_chat is None and user is not None and user.id == context.bot.id:
         await reply(message, SELF_TARGET)
         return "protected"
+    # Anonymous administrators write as the group, the linked channel's posts
+    # are forwarded automatically; its other messages are caught below.
+    if sender_chat is not None and (
+        sender_chat.id == chat.id or target_message.is_automatic_forward
+    ):
+        await reply(message, UNSUPPORTED_TARGET)
+        return "unsupported_target"
 
     api = PtbModerationApi(context.bot)
     try:
         actor_info = await api.get_member(chat.id, actor.id)
-        # Users who left are reported explicitly (``left`` / ``kicked``). Any error
-        # means the target's rights are unknown, so never assume "plain member".
-        target_info = await api.get_member(chat.id, target.id)
+        if sender_chat is not None:
+            linked = await get_deps(context).linked_channels.get(api, chat.id)
+            if linked == sender_chat.id:
+                await reply(message, UNSUPPORTED_TARGET)
+                return "unsupported_target"
+            # A channel identity is never an administrator of the group.
+            target = Target(sender_chat.id, sender_chat.effective_name or "", is_channel=True)
+            target_info = MemberInfo(MemberRole.MEMBER)
+        else:
+            assert user is not None  # noqa: S101 - checked above
+            target = Target.user(user)
+            # Users who left are reported explicitly (``left`` / ``kicked``). Any error
+            # means the target's rights are unknown, so never assume "plain member".
+            target_info = await api.get_member(chat.id, user.id)
     except (ModerationApiError, RateLimitedError):
-        logger.warning("moderation: member lookup failed", exc_info=True)
+        logger.warning("moderation: member or linked channel lookup failed", exc_info=True)
         await reply(message, LOOKUP_FAILED)
         return "failed"
 
@@ -140,9 +179,12 @@ async def _prepare(update: Update, context: Context, verb: str, usage: str) -> R
             return request
 
 
-def mention(user: User) -> str:
-    """MarkdownV2 mention of the handled user: only a fragment of the name is shown."""
-    return f"[{escape_markdown_v2(public_name(user.full_name))}](tg://user?id={user.id})"
+def mention(target: Target) -> str:
+    """MarkdownV2 mention of the handled user: only a fragment of the name is shown.
+
+    Channels get no link (``tg://user`` only works for users)."""
+    name = escape_markdown_v2(public_name(target.name))
+    return name if target.is_channel else f"[{name}](tg://user?id={target.id})"
 
 
 async def ban_command(update: Update, context: Context) -> str | None:
@@ -161,6 +203,7 @@ async def execute_ban(request: Request, context: Context, *, note: str = "") -> 
             request.target.id,
             by=request.actor.id,
             extra_message_ids=[request.target_message.message_id],
+            sender_chat=request.target.is_channel,
         )
     except (ModerationApiError, RateLimitedError):
         logger.warning("ban failed", exc_info=True)
@@ -187,6 +230,9 @@ async def warn_command(update: Update, context: Context) -> str | None:
     request = await _prepare(update, context, "警告", WARN_USAGE)
     if isinstance(request, str):
         return request
+    if request.target.is_channel:
+        await reply(request.message, CHANNEL_WARN)
+        return "unsupported_target"
     try:
         result = await get_deps(context).moderation.warn(
             PtbModerationApi(context.bot), request.chat_id, request.target.id, by=request.actor.id

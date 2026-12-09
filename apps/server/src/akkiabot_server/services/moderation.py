@@ -98,6 +98,10 @@ class ModerationApi(Protocol):
 
     async def ban(self, chat_id: int, user_id: int) -> None: ...
 
+    async def ban_sender_chat(self, chat_id: int, sender_chat_id: int) -> None:
+        """Ban a channel identity: it can no longer write in the group (``banChatSenderChat``)."""
+        ...
+
     async def delete_messages(self, chat_id: int, message_ids: Sequence[int]) -> None:
         """Delete up to :data:`DELETE_BATCH_SIZE` messages (missing ones are skipped)."""
         ...
@@ -159,14 +163,20 @@ class ModerationService:
         by: int,
         restriction: Restriction = Restriction.ADMIN_BAN,
         extra_message_ids: Iterable[int] = (),
+        sender_chat: bool = False,
     ) -> BanResult:
         """Ban ``user_id`` and delete their logged messages (plus ``extra_message_ids``).
 
+        With ``sender_chat`` the id is a channel identity, banned with
+        ``banChatSenderChat``; its messages are logged under the channel id.
         Permission checks are the caller's job (see :func:`authorize`). Raises
         :class:`ModerationApiError` / :class:`RateLimitedError` when the ban itself
         fails; nothing is recorded then.
         """
-        await self._call(api.ban, chat_id, user_id, method="banChatMember")
+        if sender_chat:
+            await self._call(api.ban_sender_chat, chat_id, user_id, method="banChatSenderChat")
+        else:
+            await self._call(api.ban, chat_id, user_id, method="banChatMember")
         async with session_scope(self._session_factory) as session:
             await ChatMemberRepository(session).set_restriction(
                 chat_id, user_id, restriction, restricted_by=by
@@ -174,7 +184,11 @@ class ModerationService:
         count_moderation_action("ban")
         logger.info(
             "member banned",
-            extra={"target_user_id": user_id, "restriction": restriction.value},
+            extra={
+                "target_user_id": user_id,
+                "restriction": restriction.value,
+                "sender_chat": sender_chat,
+            },
         )
         purge = await self.purge_history(api, chat_id, user_id, extra_message_ids)
         return BanResult(purge)
