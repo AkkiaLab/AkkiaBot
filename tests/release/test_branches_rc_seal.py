@@ -269,7 +269,7 @@ def test_alternative_evidence_allows_seal_and_formal_verification(
     sha = _accepted_rc(repo, gh, version)
     gh.statuses[sha] = "failure"
     gh.record_alternative_evidence(sha)
-    gh.record_staging_smoke(sha, passed=True)
+    gh.record_staging_smoke(sha, "success")
 
     assert seal(repo.git, gh, V(version)).sha == sha
     assert verify_formal(repo.git, gh, version).sha == sha
@@ -311,7 +311,7 @@ def test_verify_formal_summary_reports_the_evidence_used(
     assert output.read_text() == f"sha={sha}\nversion={tag}\n"
 
 
-@pytest.mark.parametrize("staging_state", [None, "failure"])
+@pytest.mark.parametrize("staging_state", [None, "pending", "failure"])
 def test_smoke_is_required_by_window_seal_and_production_verify(
     repo: Repo, gh: FakeGitHub, staging_state: str | None
 ) -> None:
@@ -337,6 +337,7 @@ def test_smoke_is_required_by_window_seal_and_production_verify(
     ("path", "affected"),
     [
         ("docs/release.md", False),
+        ("apps/webapp/src/dev/mockTelegramEnv.ts", False),
         ("apps/server/src/akkiabot_server/bot/handlers/join_request.py", True),
         ("apps/webapp/src/captcha.ts", True),
         ("packages/antispam/src/rules.py", True),
@@ -350,7 +351,7 @@ def test_telegram_evidence_depends_on_release_diff(
     create_release(repo.git, version)
     sha = repo.commit(version.branch, path, "candidate\n")
     create_rc(repo.git, gh, version)
-    gh.record_staging_smoke(sha, passed=True)
+    gh.record_staging_smoke(sha, "success")
     if affected:
         report = run_window(repo.git, gh, OPEN, version=version, phase=Phase.RELEASE)
         assert report.failed

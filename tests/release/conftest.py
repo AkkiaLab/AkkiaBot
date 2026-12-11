@@ -19,6 +19,7 @@ from scripts.release.github import (
     SMOKE_CONTEXT,
     Issue,
     PullRequest,
+    SmokeState,
     review_problems,
 )
 
@@ -156,8 +157,8 @@ class FakeGitHub:
             SMOKE_CONTEXT: self.smoke_statuses,
         }[context].get(sha)
 
-    def record_staging_smoke(self, sha: str, *, passed: bool) -> None:
-        self.smoke_statuses[sha] = "success" if passed else "failure"
+    def record_staging_smoke(self, sha: str, state: SmokeState) -> None:
+        self.smoke_statuses[sha] = state
 
     def staging_ci_passed(self, sha: str, branch: str) -> bool:
         return (sha, branch) in self.staging_ci

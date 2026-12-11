@@ -100,7 +100,7 @@ flowchart LR
 
 #### 4.1.1 不依赖用户会话的 staging 冒烟
 
-从 v1.6.0 起，发布工具在部署后核对运行中的后端镜像和 Mini App `version.json` 均为 RC SHA，检查公网 `/readyz`、Mini App 来源的 CORS 预检与验证请求被拒。验证接口先验 Turnstile，伪造 initData 的独立拒绝检查走共用签名校验的页面事件接口。再用 staging bot 在 Telegram 测试端点调用 `getMe`，并用本次合成 challenge ID 在 Loki 匹配对应的 staging 拒绝日志。结束时再次核对前后端 SHA、有效 RC 和原租约。结果写在 RC SHA 的 `staging-smoke`，GitHub 上的说明只包含通过或失败。生产校验只读取结果，探针只访问 staging。
+从 v1.6.0 起，发布工具在部署后核对运行中的后端镜像和 Mini App `version.json` 均为 RC SHA，检查公网 `/readyz`、Mini App 来源的 CORS 预检与验证请求被拒。验证接口先验 Turnstile，伪造 initData 的独立拒绝检查走共用签名校验的页面事件接口。再用 staging bot 在 Telegram 测试端点调用 `getMe`，并用本次合成 challenge ID 在 Loki 匹配对应的 staging 拒绝日志。结束时再次核对前后端 SHA、有效 RC 和原租约。取得有效租约并确认 RC 仍有效后，先将该 SHA 的 `staging-smoke` 写为 `pending`，使同 SHA 的旧成功状态立即失效。前端部署、部署后健康或 SHA 检查、冒烟任一明确失败时写为 `failure`；只有全部检查通过才写 `success`。GitHub 状态说明只包含进度或结论。生产校验只读取结果，探针只访问 staging。
 
 独立试跑可用 `python -m scripts.release.staging_smoke <SHA>`（在已同步依赖的 Python workspace 内读取 `deploy/staging/smoke.env.tpl` 所列的环境变量）。独立试跑仅用于已协调且版本稳定的 staging，退出状态表示结果，GitHub 状态由持有发布租约的部署入口写入。
 
@@ -113,7 +113,7 @@ flowchart LR
 ### 4.2 封版（`release-seal.yml` / `just release seal vX.Y.Z`）
 
 1. 最新 RC 的 SHA 必须等于分支 HEAD，并通过验收门禁，否则不加锁、不打 tag。
-   - 从 v1.6.0 起，RC 必须有 `staging-smoke=success`。取当前 SHA 的祖先中版本号最高的更早正式 tag，按两棵树的路径差异判定是否涉及入群、验证码或 antispam。保守覆盖后端、共享核心、反垃圾和 Mini App 的运行时代码、依赖锁和部署配置，匹配清单见 `scripts/release/evidence.py`。找不到正式祖先时要求真实验收或适用例外。
+   - 从 v1.6.0 起，RC 必须有 `staging-smoke=success`。取当前 SHA 的祖先中版本号最高的更早正式 tag，按两棵树的路径差异判定是否涉及入群、验证码或 antispam。保守覆盖后端、共享核心、反垃圾和 Mini App 的运行时代码、依赖锁和部署配置，排除仅在开发模式加载的 `apps/webapp/src/dev/`。匹配清单见 `scripts/release/evidence.py`。找不到正式祖先时要求真实验收或适用例外。
    - 差异命中上述路径时须有 `staging-acceptance=success`，缺登录会话时可走上述独立例外；关掉 `scripts/release/evidence.py` 的 `ALLOW_MISSING_TELEGRAM_SESSION` 即可取消新版本的例外。差异未命中且未通过真实验收时，发版记录写“真实 Telegram 未验证”，可封版。
    - v1.6.0 前的正式发布继续按原有验收证据校验，保留历史 tag 的重试能力。
 2. 把分支加入规则集 `releases 封版`（`update`、`deletion`、`non_fast_forward`，无绕过者）：GitHub 直接拒绝之后的 PR 合并和直接推送，上合机器人也无法写入。

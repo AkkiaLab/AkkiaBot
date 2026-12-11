@@ -12,7 +12,8 @@ TELEGRAM_NOT_REQUIRED = "telegram-not-required"
 TELEGRAM_NOT_VERIFIED = "真实 Telegram 未验证"
 
 # Shared runtime and dependencies can affect any of the three paths. Test and
-# documentation paths live outside these production directories.
+# documentation paths live outside these production directories. The Mini App's
+# dev directory is loaded only under import.meta.env.DEV.
 TELEGRAM_PATHS = (
     "apps/server/src/",
     "apps/server/pyproject.toml",
@@ -31,6 +32,7 @@ TELEGRAM_PATHS = (
     "pyproject.toml",
     "uv.lock",
     "pnpm-lock.yaml",
+    ":(exclude)apps/webapp/src/dev/",
 )
 
 

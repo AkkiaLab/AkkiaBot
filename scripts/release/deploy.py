@@ -38,7 +38,7 @@ from pathlib import Path
 
 from scripts.release.evidence import SMOKE_REQUIRED_FROM, telegram_required
 from scripts.release.git import Git, GitError
-from scripts.release.github import GitHub
+from scripts.release.github import SMOKE_CONTEXT, GitHub, SmokeState
 from scripts.release.rc import check_rc, select_baseline
 from scripts.release.seal import verify_formal
 from scripts.release.versions import ReleaseError
@@ -527,9 +527,20 @@ def release_staging(
     )
     lines: list[str] = []
     held = staging_lease.acquire(git, candidate.sha, tag)
+
+    def record_smoke(state: SmokeState) -> None:
+        current = check_rc(git.state(), tag, gh.sealed_branches())
+        if current != candidate or staging_lease.check(git, candidate.sha) != held:
+            raise ReleaseError("staging 冒烟期间 RC 或租约变化，需要重新验收")
+        gh.record_staging_smoke(candidate.sha, state)
+        lines.append(f"{SMOKE_CONTEXT}={state}")
+
     keep = False
     try:
         lines.append(f"已取得 staging 租约（{held.commit[:12]}，到 {held.expires.isoformat()}）")
+        if smoke_required:
+            # Supersede any previous success before staging can change.
+            record_smoke("pending")
         nonce = held.commit[:12]
         try:
             conclusion = gh.run_and_wait(
@@ -550,6 +561,8 @@ def release_staging(
             return StagingResult(LEASE_KEPT, lines)
         lines.append(f"staging Mini App（{WEBAPP_WORKFLOW}）：{conclusion}")
         if conclusion != "success":
+            if smoke_required:
+                record_smoke("failure")
             lines.append(
                 "前端未部署成功（运行已结束）：后端未改动，已停止；查因后重跑 `just release-staging`"
             )
@@ -557,21 +570,19 @@ def release_staging(
         result = deploy(git, gh, target, tag, allow_migration=allow_migration, run=run, log=log)
         lines += result.lines
         if result.code != 0:
+            if smoke_required:
+                record_smoke("failure")
             return StagingResult(result.code, lines)
         if smoke_required:
             smoke = staging_smoke(target, candidate.sha, run)
-            current = check_rc(git.state(), tag, gh.sealed_branches())
-            if current != candidate or staging_lease.check(git, candidate.sha) != held:
-                raise ReleaseError("staging 冒烟期间 RC 或租约变化，需要重新验收")
             passed = smoke.returncode == 0
-            gh.record_staging_smoke(candidate.sha, passed=passed)
             lines.extend(
                 line for line in smoke.stdout.splitlines() if line.startswith("staging 冒烟")
             )
             lines.extend(
                 line for line in smoke.stderr.splitlines() if line.startswith("staging 冒烟")
             )
-            lines.append(f"staging-smoke={'success' if passed else 'failure'}")
+            record_smoke("success" if passed else "failure")
             if not passed:
                 return StagingResult(1, lines)
         if alternative:
