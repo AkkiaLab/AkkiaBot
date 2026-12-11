@@ -10,7 +10,7 @@ flowchart LR
   P[补丁任务] -->|PR · squash| R0[releases/v1.3.1]
   R0 -->|上合 merge| R1 -->|上合 merge| R2[releases/v1.5.0] -->|上合 merge| M[master]
   R1 -->|发布日 18:00 冻结 · RC| RC[v1.4.0-rc.N] -->|同 sha 前后端| S[staging 差异验收]
-  S -->|staging-acceptance=success| SEAL[封版：锁分支 → 回读 → 正式 tag v1.4.0]
+  S -->|staging 验收门禁通过| SEAL[封版：锁分支 → 回读 → 正式 tag v1.4.0]
   SEAL --> PROD[release-production.yml：维护者审批 production] --> D[运行机部署后端 → webapp-promote]
 ```
 
@@ -86,27 +86,36 @@ flowchart LR
 1. `release-rc.yml -f version=vX.Y.Z` 在版本分支 HEAD 上创建下一个 RC（HEAD 已有最新 RC 时沿用，不重复创建）；`-f tag=vX.Y.Z-rc.N` 重新部署已有 RC。RC 只在这里（或由发布窗口触发这里）创建，不监听 tag 推送，一个 RC 对应一次运行。
 2. `check-rc`：RC 必须是该版本最新的 RC，且等于分支当前 HEAD；否则判为过期，需要新 RC。
 3. 同一 sha 构建后端镜像（`release.yml`，只打 sha 标签）。RC 工作流本身不写 staging。
-4. 交接给运行机（staging 栈、1Password 与测试会话都在运行机上）：`just release-staging vX.Y.Z-rc.N <场景>`。以下步骤严格按顺序执行，任一步失败都会停止，不进入后续步骤：
+4. 交接给运行机（staging 栈、1Password 与测试会话都在运行机上）：需要真实验收时运行 `just release-staging vX.Y.Z-rc.N <场景>`，版本差异无需真实验收时运行 `just release deploy staging vX.Y.Z-rc.N`。以下步骤严格按顺序执行：
    0. 先同步 Python workspace 依赖（`just release-staging` / `just release-deploy` 都依赖 `setup-py`，即 `uv sync --all-packages --locked`）。直接用 `just release deploy …` 调用时，发布工具在加锁、取租约和任何部署之前检查 `akkiabot_e2e` 是否可导入（本机渲染 staging 模板和验收都需要它），缺失时以退出码 3 报错，不部署前端或后端；先执行 `just setup-py` 再重试；
    1. 取得本机 staging 锁和仓库级 **staging 租约**，并再次核对 RC 有效；
    2. 触发 `webapp-deploy.yml -f sha=<sha>` 发布 staging Mini App，并等待它成功；
    3. 用该 commit 的 `deploy/upgrade.sh` 升级运行机上配置的 staging 栈（目录取 `AKKIABOT_STAGING_DIR`，见 §7「运行机部署目标」；渲染该 commit 的 `staging/app.env.tpl`）；
    4. 公网 `/readyz` 必须通过，Mini App `version.json` 必须可读且等于该 sha；否则命令以非零退出（9 / 10），不进入验收；
-   5. 执行 `just e2e-staging --record-status <sha> --baseline <基线> --scenarios <场景>`（不带场景时全量）；
+   5. 从 v1.6.0 起，在同一把锁和租约内执行 §4.1.1 的冒烟。需要真实 Telegram 验收时，执行 `just e2e-staging --record-status <sha> --baseline <基线> --scenarios <场景>`（不带场景时全量）；
    6. 结束后释放租约（包括失败）。唯一例外：前端运行超时或查询出错时，工具先取消该运行，必要时强制取消，并等 GitHub 确认它已结束；无法确认时（找不到运行，或取消后仍未结束）**保留租约**并以退出码 11 结束，因为迟到的上传仍可能覆盖下一个 RC。恢复：在 Actions 中确认该 `webapp-deploy` 运行已结束，再执行 `just release lease release <sha>`，然后重跑；租约最迟在到期时间自动失效。
 5. staging 租约（`scripts/release/lease.py`）：引用 `refs/release/staging-lease` 指向一个租约 commit，它的父提交是被租用的 sha，提交说明记录持有者和到期时间（默认 6 小时）。取得租约用 `--force-with-lease` 原子地“不存在才创建”，过期租约用比较并交换接管；释放同样只删除自己的租约。staging Mini App 的**所有**上传（`webapp-deploy.yml`，手动运行也一样）在上传前用 master 上的工具执行 `lease check <sha>`，只有租约有效且正好属于该 sha 时才上传。因此另一个 RC 或一次手动部署都无法在验收期间替换前端；后端和验收由同一个持有租约的进程执行。手动部署 staging 前端须先取得租约：`just release lease acquire <sha>`，用完后执行 `just release lease release <sha>`。查看当前租约：`just release lease show`。该引用不在 `refs/heads`、`refs/tags` 下，不受分支或 tag 规则约束，也不会触发工作流。
 6. 基线：该 sha 的**祖先**中、`staging-acceptance=success` 且不被其他已验收祖先包含的最近一个（`just release baseline <sha>`）。只认祖先，补丁谱系（从旧 tag 切出）不会拿到较新常规版本的验收结果，反之亦然；不使用“全局最近一次成功”。没有已验收祖先时必须全量验收。
 7. 场景选择、跳过原因、`success` 的含义和 PEER_FLOOD/FloodWait 处理不变（`docs/e2e-acceptance.md` §6、§6.2）。区间内没有明确涉及的场景时仍按现行规则选 `commands.help` 作最小冒烟，并在发版记录中写明。
 
+#### 4.1.1 不依赖用户会话的 staging 冒烟
+
+从 v1.6.0 起，发布工具在部署后核对运行中的后端镜像和 Mini App `version.json` 均为 RC SHA，检查公网 `/readyz`、Mini App 来源的 CORS 预检与验证请求被拒。验证接口先验 Turnstile，伪造 initData 的独立拒绝检查走共用签名校验的页面事件接口。再用 staging bot 在 Telegram 测试端点调用 `getMe`，并用本次合成 challenge ID 在 Loki 匹配对应的 staging 拒绝日志。结束时再次核对前后端 SHA、有效 RC 和原租约。取得有效租约并确认 RC 仍有效后，先将该 SHA 的 `staging-smoke` 写为 `pending`，使同 SHA 的旧成功状态立即失效。前端部署、部署后健康或 SHA 检查、冒烟任一明确失败时写为 `failure`；只有全部检查通过才写 `success`。GitHub 状态说明只包含进度或结论。生产校验只读取结果，探针只访问 staging。
+
+独立试跑可用 `python -m scripts.release.staging_smoke <SHA>`（在已同步依赖的 Python workspace 内读取 `deploy/staging/smoke.env.tpl` 所列的环境变量）。独立试跑仅用于已协调且版本稳定的 staging，退出状态表示结果，GitHub 状态由持有发布租约的部署入口写入。
+
 #### 缺少 Telegram 登录会话时的替代验收
 
-运行机先执行 `just setup-py`，再执行 `just release deploy staging <RC tag> --alternative`（需要 Docker 组权限）。该入口先核对最新 RC 的同 SHA、同发布分支 push CI（所有发布分支推送都会运行这两项检查），其中 Python job（含 PostgreSQL、Redis 集成与迁移检查）和前端 job 均须成功。随后持有 staging 锁与租约完成标准部署、配置和迁移检查、同 SHA 回读与公网 `/readyz`，并检查 Mini App 首页和 captcha 路由可访问。全部通过才写入独立的 `staging-alternative-evidence=success`。
+运行机先执行 `just setup-py`，再执行 `just release deploy staging <RC tag> --alternative`（需要 Docker 组权限）。该入口先核对最新 RC 的同 SHA、同发布分支 push CI（所有发布分支推送都会运行这两项检查），其中 Python job（含 PostgreSQL、Redis 集成与迁移检查）和前端 job 均须成功。随后持有 staging 锁与租约完成标准部署、配置和迁移检查、同 SHA 回读与公网 `/readyz`，并检查 Mini App 首页和 captcha 路由可访问。从 v1.6.0 起还须通过 staging 冒烟。全部通过才写入独立的 `staging-alternative-evidence=success`。
 
-凭替代证据发布时，真实 Telegram 场景记为未验证。原有 `staging-acceptance` 状态保留，并继续作为真实差异验收的基线依据。凭替代证据封版的版本由维护者审批生产后端和前端。
+此例外也适用于差异涉及入群、验证码或 antispam 的版本。凭替代证据发布时，记录“真实 Telegram 未验证”，并在上线后检查单登记待跟进的场景。原有 `staging-acceptance` 状态保留，并继续作为真实差异验收的基线依据。凭替代证据封版的版本由维护者审批生产后端和前端。
 
 ### 4.2 封版（`release-seal.yml` / `just release seal vX.Y.Z`）
 
-1. 最新 RC 须有 `staging-acceptance=success` 或上述替代证据，且其 SHA 等于分支 HEAD；否则不加锁、不打 tag。
+1. 最新 RC 的 SHA 必须等于分支 HEAD，并通过验收门禁，否则不加锁、不打 tag。
+   - 从 v1.6.0 起，RC 必须有 `staging-smoke=success`。取当前 SHA 的祖先中版本号最高的更早正式 tag，按两棵树的路径差异判定是否涉及入群、验证码或 antispam。保守覆盖后端、共享核心、反垃圾和 Mini App 的运行时代码、依赖锁和部署配置，排除仅在开发模式加载的 `apps/webapp/src/dev/`。匹配清单见 `scripts/release/evidence.py`。找不到正式祖先时要求真实验收或适用例外。
+   - 差异命中上述路径时须有 `staging-acceptance=success`，缺登录会话时可走上述独立例外；关掉 `scripts/release/evidence.py` 的 `ALLOW_MISSING_TELEGRAM_SESSION` 即可取消新版本的例外。差异未命中且未通过真实验收时，发版记录写“真实 Telegram 未验证”，可封版。
+   - v1.6.0 前的正式发布继续按原有验收证据校验，保留历史 tag 的重试能力。
 2. 把分支加入规则集 `releases 封版`（`update`、`deletion`、`non_fast_forward`，无绕过者）：GitHub 直接拒绝之后的 PR 合并和直接推送，上合机器人也无法写入。
 3. 回读：规则集包含该分支，`GET /rules/branches/<分支>` 显示规则已生效，分支 HEAD 仍等于 RC。规则未生效则失败、不打 tag；锁定期间分支被推进（竞态）则撤销锁定、不打 tag，需要新 RC。
 4. 在 RC 的同一 commit 上创建正式 tag，回读确认。tag 保护规则集禁止更新和删除 `v*` tag。
@@ -115,7 +124,7 @@ flowchart LR
 
 ### 4.3 生产（`release-production.yml` + 运行机）
 
-- `verify`：只能从 master 运行；正式 tag 所在分支已封版、分支 HEAD 等于 tag、tag 在最新 RC 上，且验收记录符合封版门禁；环境 `production` 必须配置了审批人（没有就失败，防止 GitHub 自动创建一个无保护的环境后直接放行）。
+- `verify`：只能从 master 运行；正式 tag 所在分支已封版、分支 HEAD 等于 tag、tag 在最新 RC 上，且验收记录符合 §4.2 的同一门禁（含适用版本的 `staging-smoke`）；环境 `production` 必须配置了审批人（没有就失败，防止 GitHub 自动创建一个无保护的环境后直接放行）。
 - `image`：确保该 sha 的镜像存在。
 - `approve`：环境 `production`，等待维护者审批。智能体不审批。
 - `handoff`：向可选的发布通知 webhook 发送 `release-production-approved`，由接收方在运行机执行 `just release-deploy production vX.Y.Z`（未配置时手动执行）。该命令再次执行 `verify-formal`，并确认本次 tag 的 `生产发布 vX.Y.Z` 运行（master 上）`approve` 成功且有 `production` 环境的批准记录，否则不连接服务器。
@@ -148,7 +157,7 @@ flowchart LR
 | staging 部署失败 | 前端失败时后端未改动；后端失败看 `upgrade.sh` 退出码；公网或版本检查失败为 9 / 10，不进入验收 | 查因后重跑 `just release-staging`（租约已释放） |
 | 前端运行未确认结束（退出码 11） | 租约保留，后端未改动 | 在 Actions 确认运行已结束后 `just release lease release <sha>`，再重跑 |
 | staging 租约被占用 | 新的部署被拒绝 | 等待持有者结束；持有者异常退出时等租约过期，或核实后执行 `just release lease release <sha>` |
-| 验收未通过 | `staging-acceptance=failure`，不能封版 | 修复进 release → 新 RC |
+| 验收未通过 | 所需的 `staging-smoke` 或 Telegram 验收证据缺失 | 查明失败原因，按同一 RC 重跑或修复后出新 RC |
 | 封版锁定未生效 / 打 tag 失败 | 无正式 tag | 修复后重跑封版（幂等续做） |
 | 封版竞态 | 已撤销锁定，无正式 tag | 新 RC → 验收 → 封版 |
 | 生产审批未通过 | 不部署 | 维护者审批或重新运行同一 tag |
