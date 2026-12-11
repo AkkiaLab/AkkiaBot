@@ -12,7 +12,16 @@ import pytest
 
 from scripts.release import deploy
 from scripts.release.git import Git
-from scripts.release.github import SEALED_RULE_TYPES, Issue, PullRequest, review_problems
+from scripts.release.github import (
+    ACCEPTANCE_CONTEXT,
+    ALTERNATIVE_CONTEXT,
+    SEALED_RULE_TYPES,
+    SMOKE_CONTEXT,
+    Issue,
+    PullRequest,
+    SmokeState,
+    review_problems,
+)
 
 
 def sh(cwd: Path, *args: str) -> str:
@@ -138,11 +147,18 @@ class FakeGitHub:
     seal_calls: list[tuple[str, bool]] = field(default_factory=list)
 
     alternative_statuses: dict[str, str] = field(default_factory=dict)
+    smoke_statuses: dict[str, str] = field(default_factory=dict)
     staging_ci: set[tuple[str, str]] = field(default_factory=set)
 
-    def acceptance(self, sha: str, context: str = "staging-acceptance") -> str | None:
-        statuses = self.statuses if context == "staging-acceptance" else self.alternative_statuses
-        return statuses.get(sha)
+    def acceptance(self, sha: str, context: str = ACCEPTANCE_CONTEXT) -> str | None:
+        return {
+            ACCEPTANCE_CONTEXT: self.statuses,
+            ALTERNATIVE_CONTEXT: self.alternative_statuses,
+            SMOKE_CONTEXT: self.smoke_statuses,
+        }[context].get(sha)
+
+    def record_staging_smoke(self, sha: str, state: SmokeState) -> None:
+        self.smoke_statuses[sha] = state
 
     def staging_ci_passed(self, sha: str, branch: str) -> bool:
         return (sha, branch) in self.staging_ci

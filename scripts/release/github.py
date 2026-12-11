@@ -17,12 +17,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 from scripts.release.versions import ReleaseError
 
 ACCEPTANCE_CONTEXT = "staging-acceptance"
 ALTERNATIVE_CONTEXT = "staging-alternative-evidence"
+SMOKE_CONTEXT = "staging-smoke"
+SmokeState = Literal["pending", "success", "failure"]
 #: Ruleset whose ``include`` list holds every sealed release branch (docs/release.md §4).
 SEALED_RULESET = "releases 封版"
 #: Rule types the sealed ruleset must enforce on a branch before a formal tag is created.
@@ -84,6 +86,8 @@ class GitHub(Protocol):
     def acceptance(self, sha: str, context: str = ACCEPTANCE_CONTEXT) -> str | None: ...
     def staging_ci_passed(self, sha: str, branch: str) -> bool: ...
     def record_alternative_evidence(self, sha: str) -> None: ...
+
+    def record_staging_smoke(self, sha: str, state: SmokeState) -> None: ...
     def sealed_branches(self) -> set[str]: ...
     def set_sealed(self, branch: str, *, sealed: bool) -> None: ...
     def branch_rule_types(self, branch: str) -> set[str]: ...
@@ -211,6 +215,21 @@ class GhCli:
                 "state": "success",
                 "context": ALTERNATIVE_CONTEXT,
                 "description": "替代证据通过，Telegram 未验证",
+            },
+        )
+
+    def record_staging_smoke(self, sha: str, state: SmokeState) -> None:
+        self._api(
+            self._r(f"statuses/{sha}"),
+            method="POST",
+            body={
+                "state": state,
+                "context": SMOKE_CONTEXT,
+                "description": {
+                    "pending": "Staging 冒烟进行中",
+                    "success": "Staging 冒烟通过",
+                    "failure": "Staging 冒烟失败",
+                }[state],
             },
         )
 

@@ -8,9 +8,9 @@ import pytest
 from scripts.release import deploy, lease
 from scripts.release.branches import create_release
 from scripts.release.git import Git
-from scripts.release.github import GhError, RunNotTerminatedError
+from scripts.release.github import SMOKE_CONTEXT, GhError, RunNotTerminatedError
 from scripts.release.rc import create_rc
-from scripts.release.seal import seal
+from scripts.release.seal import seal, verify_formal
 from scripts.release.versions import ReleaseError, Version
 from tests.release.conftest import FakeGitHub, Repo, example_target
 
@@ -152,6 +152,61 @@ def test_release_staging_stops_on_any_failed_check(
     assert lease.read_lease(repo.git) is None
 
 
+@pytest.mark.parametrize(
+    ("healthy", "expected_code"),
+    [(False, deploy.PUBLIC_HEALTH_FAILED), (True, deploy.WEBAPP_VERSION_MISMATCH)],
+)
+def test_failed_staging_rerun_supersedes_previous_smoke_success(
+    repo: Repo,
+    gh: FakeGitHub,
+    monkeypatch: pytest.MonkeyPatch,
+    healthy: bool,
+    expected_code: int,
+) -> None:
+    version = V("v1.6.0")
+    create_release(repo.git, version)
+    repo.commit(version.branch, "deploy/upgrade.sh", "#!/bin/sh\n")
+    candidate, _ = create_rc(repo.git, gh, version)
+    sha = candidate.sha
+    gh.statuses[sha] = "success"
+    gh.record_staging_smoke(sha, "success")
+    monkeypatch.setattr(deploy, "template_environment", lambda: {})
+    monkeypatch.setattr(deploy, "http_ok", lambda _: healthy)
+    monkeypatch.setattr(deploy, "fetch_json", lambda _: {"sha": "0" * 40})
+
+    def frontend(_: dict[str, str]) -> None:
+        assert lease.check(repo.git, sha).sha == sha
+        assert gh.acceptance(sha, SMOKE_CONTEXT) == "pending"
+
+    gh.on_run = frontend
+
+    def host(
+        args: list[str], stdin: str | None, env: dict[str, str] | None
+    ) -> subprocess.CompletedProcess[str]:
+        assert args[0] != "op"  # Pre-checks fail before running the smoke probe.
+        return subprocess.CompletedProcess(args, 0, sha if stdin is None else "", "")
+
+    result = deploy.release_staging(
+        repo.git,
+        gh,
+        example_target("staging"),
+        candidate.tag,
+        scenarios=None,
+        accept=False,
+        run=host,
+    )
+    assert result.code == expected_code
+    assert gh.acceptance(sha, SMOKE_CONTEXT) == "failure"
+    assert lease.read_lease(repo.git) is None
+    with pytest.raises(ReleaseError, match="staging-smoke"):
+        seal(repo.git, gh, version)
+    assert not gh.seal_calls
+    repo.push(sha, f"refs/tags/{version}")
+    gh.sealed.add(version.branch)
+    with pytest.raises(ReleaseError, match="staging-smoke"):
+        verify_formal(repo.git, gh, str(version))
+
+
 def test_production_public_health_failure_stops_before_frontend(
     repo: Repo, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -252,6 +307,7 @@ def test_unconfirmed_frontend_run_keeps_the_lease(
         ("v1.5.0", None),
         ("v1.5.1", None),
         ("v1.6.0", None),
+        ("v1.6.0", "bot-smoke"),
         ("v1.5.1", "ci"),
         ("v1.5.1", "smoke"),
         ("v1.5.1", "telegram"),
@@ -279,6 +335,10 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
     def host(
         args: list[str], stdin: str | None, env: dict[str, str] | None
     ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["op", "run"]:
+            assert sha in args
+            assert lease.check(repo.git, sha).sha == sha
+            return subprocess.CompletedProcess(args, int(blocked_at == "bot-smoke"), "", "")
         if "docker compose config --quiet" in args[-1]:
             assert lease.check(repo.git, sha).sha == sha
             return subprocess.CompletedProcess(args, 0, f"image:{sha}\n", "")
@@ -297,7 +357,11 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
             accept_run=lambda _: pytest.fail("真实 Telegram 验收被执行"),
         )
 
-    if blocked_at:
+    if blocked_at == "bot-smoke":
+        assert run().code == 1
+        assert gh.smoke_statuses == {sha: "failure"}
+        assert not gh.alternative_statuses
+    elif blocked_at:
         errors = {"ci": "push CI", "smoke": "冒烟失败", "telegram": "不能与真实 Telegram 验收同用"}
         with pytest.raises(ReleaseError, match=errors[blocked_at]):
             run()
@@ -305,5 +369,7 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
     else:
         assert run().code == 0
         assert gh.alternative_statuses == {sha: "success"}
+        if version >= V("v1.6.0"):
+            assert gh.smoke_statuses == {sha: "success"}
     assert gh.statuses[sha] == "failure"
     assert lease.read_lease(repo.git) is None

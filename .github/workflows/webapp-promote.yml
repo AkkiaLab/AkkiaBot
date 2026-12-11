@@ -55,29 +55,19 @@ jobs:
             echo "::error::sha must be a full 40-character lowercase commit id"
             exit 1
           fi
-          formal="$(git tag --points-at "$SHA" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true)"
+          formal="$(git tag --sort=-version:refname --points-at "$SHA" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sed -n '1p' || true)"
           if [[ -n "$formal" ]]; then
-            echo "formal release tag: $formal"
-          elif ! git merge-base --is-ancestor "$SHA" origin/master; then
-            echo "::error::$SHA has no formal release tag and is not on master"
-            exit 1
-          fi
-          # Newest status per context wins (the API lists newest first).
-          state="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" --paginate \
-            --jq "[.[] | select(.context == \"$ACCEPTANCE_CONTEXT\")][0].state // \"missing\"" | head -n1)"
-          echo "staging acceptance of $SHA: $state"
-          if [[ "$state" != "success" ]]; then
-            verified=false
-            if [[ -n "$formal" ]]; then
-              while IFS= read -r tag; do
-                if python3 -m scripts.release verify-formal "$tag"; then
-                  verified=true
-                  break
-                fi
-              done <<< "$formal"
+            python3 -m scripts.release verify-formal "$formal"
+          else
+            if ! git merge-base --is-ancestor "$SHA" origin/master; then
+              echo "::error::$SHA has no formal release tag and is not on master"
+              exit 1
             fi
-            if [[ "$verified" != "true" ]]; then
-              echo "::error::$SHA has no successful '$ACCEPTANCE_CONTEXT' status or verified formal release"
+            # Legacy promotion of a commit without a formal version tag.
+            state="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses" --paginate \
+              --jq "[.[] | select(.context == \"$ACCEPTANCE_CONTEXT\")][0].state // \"missing\"" | head -n1)"
+            if [[ "$state" != "success" ]]; then
+              echo "::error::$SHA has no successful '$ACCEPTANCE_CONTEXT' status"
               exit 1
             fi
           fi
