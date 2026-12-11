@@ -10,8 +10,10 @@ from scripts.release.branches import create_release, defer_features, guard_pr
 from scripts.release.cli import cmd_verify_formal
 from scripts.release.github import ACCEPTANCE_CONTEXT, FIX_LABEL, FORWARD_LABEL, PullRequest
 from scripts.release.rc import check_rc, create_rc, select_baseline
+from scripts.release.schedule import Phase
 from scripts.release.seal import seal, verify_formal
 from scripts.release.versions import ReleaseError, Version
+from scripts.release.window import run_window
 from tests.release.conftest import FakeGitHub, Repo, sh
 
 V = Version.parse
@@ -267,6 +269,7 @@ def test_alternative_evidence_allows_seal_and_formal_verification(
     sha = _accepted_rc(repo, gh, version)
     gh.statuses[sha] = "failure"
     gh.record_alternative_evidence(sha)
+    gh.record_staging_smoke(sha, passed=True)
 
     assert seal(repo.git, gh, V(version)).sha == sha
     assert verify_formal(repo.git, gh, version).sha == sha
@@ -278,7 +281,7 @@ def test_alternative_evidence_allows_seal_and_formal_verification(
     ("telegram_state", "summary_text"),
     [
         ("success", "staging 真实 Telegram 验收通过"),
-        ("failure", "替代证据通过，Telegram 未验证"),
+        ("failure", "替代证据通过，真实 Telegram 未验证"),
     ],
 )
 def test_verify_formal_summary_reports_the_evidence_used(
@@ -306,3 +309,61 @@ def test_verify_formal_summary_reports_the_evidence_used(
     assert capsys.readouterr().out == expected
     assert summary.read_text() == expected
     assert output.read_text() == f"sha={sha}\nversion={tag}\n"
+
+
+@pytest.mark.parametrize("staging_state", [None, "failure"])
+def test_smoke_is_required_by_window_seal_and_production_verify(
+    repo: Repo, gh: FakeGitHub, staging_state: str | None
+) -> None:
+    version = V("v1.6.0")
+    sha = _accepted_rc(repo, gh, str(version))
+    if staging_state is not None:
+        gh.smoke_statuses[sha] = staging_state
+    report = run_window(repo.git, gh, OPEN, version=version, phase=Phase.RELEASE)
+    assert report.failed
+    assert any("staging-smoke" in line for line in report.lines)
+    assert not gh.dispatched
+    with pytest.raises(ReleaseError, match="staging-smoke"):
+        seal(repo.git, gh, version)
+    assert not gh.seal_calls
+    assert version not in repo.git.state().tags
+    repo.push(sha, f"refs/tags/{version}")
+    gh.sealed.add(version.branch)
+    with pytest.raises(ReleaseError, match="staging-smoke"):
+        verify_formal(repo.git, gh, str(version))
+
+
+@pytest.mark.parametrize(
+    ("path", "affected"),
+    [
+        ("docs/release.md", False),
+        ("apps/server/src/akkiabot_server/bot/handlers/join_request.py", True),
+        ("apps/webapp/src/captcha.ts", True),
+        ("packages/antispam/src/rules.py", True),
+    ],
+)
+def test_telegram_evidence_depends_on_release_diff(
+    repo: Repo, gh: FakeGitHub, path: str, affected: bool
+) -> None:
+    version = V("v1.6.0")
+    repo.push(repo.sha("refs/heads/master"), "refs/tags/v1.5.1")
+    create_release(repo.git, version)
+    sha = repo.commit(version.branch, path, "candidate\n")
+    create_rc(repo.git, gh, version)
+    gh.record_staging_smoke(sha, passed=True)
+    if affected:
+        report = run_window(repo.git, gh, OPEN, version=version, phase=Phase.RELEASE)
+        assert report.failed
+        assert any("staging-acceptance" in line for line in report.lines)
+        with pytest.raises(ReleaseError, match="staging-acceptance"):
+            seal(repo.git, gh, version)
+        assert not gh.seal_calls
+        gh.record_alternative_evidence(sha)
+    logs: list[str] = []
+    assert seal(repo.git, gh, version, log=logs.append).sha == sha
+    assert any("真实 Telegram 未验证" in line for line in logs)
+    verified = verify_formal(repo.git, gh, str(version))
+    assert verified.evidence == (
+        "staging-alternative-evidence" if affected else "telegram-not-required"
+    )
+    assert gh.acceptance(sha) is None

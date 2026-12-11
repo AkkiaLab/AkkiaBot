@@ -29,12 +29,14 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.release.evidence import SMOKE_REQUIRED_FROM, telegram_required
 from scripts.release.git import Git, GitError
 from scripts.release.github import GitHub
 from scripts.release.rc import check_rc, select_baseline
@@ -505,7 +507,9 @@ def release_staging(
     """
     from scripts.release import lease as staging_lease
 
-    candidate = check_rc(git.state(), tag, gh.sealed_branches())
+    state = git.state()
+    candidate = check_rc(state, tag, gh.sealed_branches())
+    smoke_required = candidate.version >= SMOKE_REQUIRED_FROM
     if alternative:
         if accept or scenarios:
             raise ReleaseError("替代证据不能与真实 Telegram 验收同用")
@@ -513,7 +517,14 @@ def release_staging(
             raise ReleaseError(
                 "RC 的 push CI 尚未通过 Python（含 PostgreSQL、Redis 集成）和前端检查"
             )
-    command = [] if alternative else staging_acceptance_command(git, gh, candidate.sha, scenarios)
+    needs_acceptance = not smoke_required or telegram_required(
+        git, state, candidate.version, candidate.sha
+    )
+    command = (
+        staging_acceptance_command(git, gh, candidate.sha, scenarios)
+        if not alternative and (needs_acceptance or accept)
+        else []
+    )
     lines: list[str] = []
     held = staging_lease.acquire(git, candidate.sha, tag)
     keep = False
@@ -547,6 +558,22 @@ def release_staging(
         lines += result.lines
         if result.code != 0:
             return StagingResult(result.code, lines)
+        if smoke_required:
+            smoke = staging_smoke(target, candidate.sha, run)
+            current = check_rc(git.state(), tag, gh.sealed_branches())
+            if current != candidate or staging_lease.check(git, candidate.sha) != held:
+                raise ReleaseError("staging 冒烟期间 RC 或租约变化，需要重新验收")
+            passed = smoke.returncode == 0
+            gh.record_staging_smoke(candidate.sha, passed=passed)
+            lines.extend(
+                line for line in smoke.stdout.splitlines() if line.startswith("staging 冒烟")
+            )
+            lines.extend(
+                line for line in smoke.stderr.splitlines() if line.startswith("staging 冒烟")
+            )
+            lines.append(f"staging-smoke={'success' if passed else 'failure'}")
+            if not passed:
+                return StagingResult(1, lines)
         if alternative:
             check_alternative_staging(target, candidate.sha, run)
             current = check_rc(git.state(), tag, gh.sealed_branches())
@@ -555,6 +582,9 @@ def release_staging(
             gh.record_alternative_evidence(candidate.sha)
             lines.append("同 SHA 的 Python、PostgreSQL/Redis 集成、前端 CI 及 staging 检查通过")
             lines.append("已写入 staging-alternative-evidence=success，Telegram 未验证")
+            return StagingResult(0, lines)
+        if not command:
+            lines.append("版本差异无需 Telegram 验收，真实 Telegram 未验证")
             return StagingResult(0, lines)
         lines.append(f"验收命令：`{' '.join(command)}`")
         if not accept:
@@ -569,6 +599,29 @@ def release_staging(
     finally:
         if not keep and not staging_lease.release(git, held):
             lines.append("释放 staging 租约失败：它已过期并被接管，或已被人工释放")
+
+
+def staging_smoke(target: Target, sha: str, run: Runner) -> subprocess.CompletedProcess[str]:
+    template = Path(__file__).resolve().parents[2] / "deploy/staging/smoke.env.tpl"
+    return run(
+        [
+            "op",
+            "run",
+            "--env-file",
+            str(template),
+            "--",
+            sys.executable,
+            "-m",
+            "scripts.release.staging_smoke",
+            sha,
+            "--dir",
+            target.directory,
+            "--ssh",
+            target.ssh or LOCAL,
+        ],
+        None,
+        template_environment(),
+    )
 
 
 def check_alternative_staging(target: Target, sha: str, run: Runner) -> None:

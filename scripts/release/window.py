@@ -25,11 +25,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from scripts.release.branches import defer_features, ensure_next_regular
+from scripts.release.evidence import describe, require_staging_evidence
 from scripts.release.git import Git, RepoState
-from scripts.release.github import GitHub
+from scripts.release.github import ALTERNATIVE_CONTEXT, GitHub
 from scripts.release.rc import Candidate, check_rc, create_rc
 from scripts.release.schedule import Phase, current_regular, window_at
-from scripts.release.seal import acceptance_evidence
 from scripts.release.versions import ReleaseError, Version
 
 RC_WORKFLOW = "release-rc.yml"
@@ -161,18 +161,15 @@ def run_window(
     tag = target.rc_tag(latest[0])
     try:
         candidate = check_rc(state, tag, sealed)
+        evidence = require_staging_evidence(git, gh, state, target, candidate.sha)
     except ReleaseError as exc:
         report.failed = True
-        report.lines.append(f"停止：{exc}")
+        report.lines.append(f"停止：{exc}，不封版")
         return report
-    evidence, acceptance = acceptance_evidence(gh, candidate.sha)
-    if evidence is None:
-        report.failed = True
-        report.lines.append(
-            f"停止：{tag} 的 staging-acceptance 是 {acceptance or '未写入'}，不封版"
-        )
-        return report
-    report.lines.append(f"{tag} 的封版依据：{evidence}=success")
+    detail = describe(evidence)
+    if evidence == ALTERNATIVE_CONTEXT:
+        detail = f"{evidence}=success，{detail}"
+    report.lines.append(f"{tag} 的封版依据：{detail}")
     if dry_run:
         report.lines.append(f"dry-run：将触发 {SEAL_WORKFLOW} 封版")
         return report

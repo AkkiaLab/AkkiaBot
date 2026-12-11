@@ -2,7 +2,7 @@ name: Release to production
 
 # Production pipeline of one formal tag (docs/release.md §4.3). Started by
 # release-seal.yml, or by hand to retry the same tag (tags never move):
-#   verify  — tag on a sealed branch, branch head = tag, accepted staging evidence,
+#   verify  — tag on a sealed branch, branch head = tag, required staging-smoke and Telegram evidence,
 #             and the `production` environment really requires a reviewer;
 #   image   — the backend image of that sha exists (built if missing);
 #   approve — environment `production`: waits for the owner's approval;

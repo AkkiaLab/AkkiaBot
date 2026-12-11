@@ -23,24 +23,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from scripts.release.evidence import describe, require_staging_evidence
 from scripts.release.git import Git
-from scripts.release.github import (
-    ACCEPTANCE_CONTEXT,
-    ALTERNATIVE_CONTEXT,
-    SEALED_RULE_TYPES,
-    GitHub,
-)
+from scripts.release.github import SEALED_RULE_TYPES, GitHub
 from scripts.release.versions import ReleaseError, Version
-
-
-def acceptance_evidence(gh: GitHub, sha: str) -> tuple[str | None, str | None]:
-    """Return the qualifying status context and the actual Telegram E2E state."""
-    state = gh.acceptance(sha)
-    if state == "success":
-        return ACCEPTANCE_CONTEXT, state
-    if gh.acceptance(sha, ALTERNATIVE_CONTEXT) == "success":
-        return ALTERNATIVE_CONTEXT, state
-    return None, state
 
 
 @dataclass
@@ -70,11 +56,8 @@ def seal(
         _lock(gh, version, log)  # resume: make sure the lock is in place
         log(f"{version} 已封版并有正式 tag（{existing}），无需重复操作")
         return SealResult(version, existing, rc_tag, created=False)
-    evidence, state_accept = acceptance_evidence(gh, rc_sha)
-    if evidence is None:
-        raise ReleaseError(
-            f"{rc_tag}（{rc_sha[:12]}）的 {ACCEPTANCE_CONTEXT} 是 {state_accept or '未写入'}，不能封版"
-        )
+    evidence = require_staging_evidence(git, gh, state, version, rc_sha)
+    log(f"{rc_tag} 的封版依据：{describe(evidence)}")
     head = state.branches.get(version)
     if head != rc_sha:
         raise ReleaseError(
@@ -133,7 +116,5 @@ def verify_formal(git: Git, gh: GitHub, tag: str) -> VerifiedRelease:
     latest = state.latest_rc(version)
     if latest is None or latest[1] != sha:
         raise ReleaseError(f"正式 tag {tag} 不在最新 RC 上")
-    evidence, _ = acceptance_evidence(gh, sha)
-    if evidence is None:
-        raise ReleaseError(f"{sha[:12]} 没有 {ACCEPTANCE_CONTEXT}=success 或适用的替代证据")
+    evidence = require_staging_evidence(git, gh, state, version, sha)
     return VerifiedRelease(version, sha, evidence)

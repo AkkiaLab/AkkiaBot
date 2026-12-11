@@ -252,6 +252,7 @@ def test_unconfirmed_frontend_run_keeps_the_lease(
         ("v1.5.0", None),
         ("v1.5.1", None),
         ("v1.6.0", None),
+        ("v1.6.0", "bot-smoke"),
         ("v1.5.1", "ci"),
         ("v1.5.1", "smoke"),
         ("v1.5.1", "telegram"),
@@ -279,6 +280,10 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
     def host(
         args: list[str], stdin: str | None, env: dict[str, str] | None
     ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["op", "run"]:
+            assert sha in args
+            assert lease.check(repo.git, sha).sha == sha
+            return subprocess.CompletedProcess(args, int(blocked_at == "bot-smoke"), "", "")
         if "docker compose config --quiet" in args[-1]:
             assert lease.check(repo.git, sha).sha == sha
             return subprocess.CompletedProcess(args, 0, f"image:{sha}\n", "")
@@ -297,7 +302,11 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
             accept_run=lambda _: pytest.fail("真实 Telegram 验收被执行"),
         )
 
-    if blocked_at:
+    if blocked_at == "bot-smoke":
+        assert run().code == 1
+        assert gh.smoke_statuses == {sha: "failure"}
+        assert not gh.alternative_statuses
+    elif blocked_at:
         errors = {"ci": "push CI", "smoke": "冒烟失败", "telegram": "不能与真实 Telegram 验收同用"}
         with pytest.raises(ReleaseError, match=errors[blocked_at]):
             run()
@@ -305,5 +314,7 @@ def test_alternative_evidence_requires_ci_and_staging_without_telegram(
     else:
         assert run().code == 0
         assert gh.alternative_statuses == {sha: "success"}
+        if version >= V("v1.6.0"):
+            assert gh.smoke_statuses == {sha: "success"}
     assert gh.statuses[sha] == "failure"
     assert lease.read_lease(repo.git) is None
