@@ -3,13 +3,27 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import func, select
-from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
+from telegram.error import (
+    BadRequest,
+    Forbidden,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+    TimedOut,
+)
 
 from akkiabot_core.db import Chat, ChatMember, ChatSettings, MessageLog, session_scope
 from akkiabot_core.db.repositories import ChatRepository, MessageLogRepository
-from akkiabot_server.bot.handlers.group import expected_delete_failure, to_incoming
+from akkiabot_server.bot.handlers.group import (
+    DELETE_FAILED,
+    DELETE_TRANSIENT_FAILURE,
+    expected_delete_failure,
+    to_incoming,
+    transient_delete_failure,
+)
 from akkiabot_server.runtime import Runtime
 from akkiabot_server.services.message_log import IncomingMessage, should_record
 from akkiabot_server.testing import BOT_USER, FakeBotApi, UpdateFactory, metric_value
@@ -181,7 +195,6 @@ async def test_expected_delete_failure_is_info(
     [
         (400, "Bad Request: some new error"),
         (403, "Forbidden: some new restriction"),
-        (500, "Internal Server Error"),
     ],
 )
 async def test_real_delete_failure_stays_warning(
@@ -198,8 +211,9 @@ async def test_real_delete_failure_stays_warning(
     with caplog.at_level(logging.INFO):
         await runtime.application.process_update(updates.service_message())
 
-    (record,) = [r for r in caplog.records if r.message == "failed to delete service message"]
+    (record,) = [r for r in caplog.records if r.message == DELETE_FAILED]
     assert record.levelno == logging.WARNING
+    assert [r for r in caplog.records if r.message == DELETE_TRANSIENT_FAILURE] == []
     # Tolerated (the handler does not crash) but still counted as an API error.
     assert metric_value("akkiabot_handler_errors_total", handler="service_message") == (
         handler_errors
@@ -207,6 +221,120 @@ async def test_real_delete_failure_stays_warning(
     assert metric_value("akkiabot_telegram_api_errors_total", method="deleteMessage") == (
         api_errors + 1
     )
+
+
+def _raise_timeout(_params: dict[str, Any]) -> Any:
+    raise TimedOut from httpx.ReadTimeout("timed out")
+
+
+def _raise_connection_error(_params: dict[str, Any]) -> Any:
+    # What PTB's HTTPXRequest raises for a transport error other than a timeout.
+    raise NetworkError("httpx.ConnectError: connection refused") from httpx.ConnectError(
+        "connection refused"
+    )
+
+
+@pytest.mark.parametrize(
+    ("respond", "error", "cause"),
+    [
+        (_raise_timeout, "TimedOut", "ReadTimeout"),
+        (_raise_connection_error, "NetworkError", "ConnectError"),
+    ],
+)
+async def test_transient_delete_failure_is_not_the_alerted_warning(
+    runtime: Runtime,
+    api: FakeBotApi,
+    updates: UpdateFactory,
+    caplog: pytest.LogCaptureFixture,
+    respond: Any,
+    error: str,
+    cause: str | None,
+) -> None:
+    api.respond("deleteMessage", respond)
+    handler_errors = metric_value("akkiabot_handler_errors_total", handler="service_message")
+    api_errors = metric_value("akkiabot_telegram_api_errors_total", method="deleteMessage")
+    with caplog.at_level(logging.INFO):
+        await runtime.application.process_update(updates.service_message())
+
+    # A separate message, so the unknown-failure alert does not fire on it.
+    assert [r for r in caplog.records if r.message == DELETE_FAILED] == []
+    (record,) = [r for r in caplog.records if r.message == DELETE_TRANSIENT_FAILURE]
+    assert record.levelno == logging.WARNING
+    assert record.__dict__["error"] == error
+    assert record.__dict__.get("cause") == cause
+    assert metric_value("akkiabot_handler_errors_total", handler="service_message") == (
+        handler_errors
+    )
+    # Still counted as an API error.
+    assert metric_value("akkiabot_telegram_api_errors_total", method="deleteMessage") == (
+        api_errors + 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "description"),
+    [
+        (500, "Internal Server Error"),
+        (502, "Bad Gateway"),
+        (413, "Request Entity Too Large"),
+        # A 429 without ``retry_after``: PTB raises a bare NetworkError.
+        (429, "Too Many Requests"),
+    ],
+)
+async def test_http_answer_without_own_class_stays_unknown_failure(
+    runtime: Runtime,
+    api: FakeBotApi,
+    updates: UpdateFactory,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    description: str,
+) -> None:
+    """PTB maps these answers to a bare ``NetworkError``; they are answers, not
+    transport failures, and keep the alerted warning."""
+    api.fail("deleteMessage", description, status=status)
+    with caplog.at_level(logging.INFO):
+        await runtime.application.process_update(updates.service_message())
+
+    assert [r for r in caplog.records if r.message == DELETE_TRANSIENT_FAILURE] == []
+    (record,) = [r for r in caplog.records if r.message == DELETE_FAILED]
+    assert record.levelno == logging.WARNING
+
+
+def _with_cause(error: TelegramError, cause: BaseException) -> TelegramError:
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "transient"),
+    [
+        (TimedOut(), True),
+        (_with_cause(NetworkError("httpx.ReadError: reset"), httpx.ReadError("reset")), True),
+        (
+            _with_cause(
+                NetworkError("httpx.RemoteProtocolError: closed"),
+                httpx.RemoteProtocolError("closed"),
+            ),
+            True,
+        ),
+        # Bare NetworkError: an HTTP answer PTB has no class for (5xx, 413…).
+        (NetworkError("Internal Server Error"), False),
+        (_with_cause(NetworkError("Unknown error"), ValueError("bug")), False),
+        (BadRequest("Message can't be deleted"), False),
+        (BadRequest("Message is too long"), False),
+        (Forbidden("Forbidden: some new restriction"), False),
+    ],
+)
+def test_transient_delete_failure(error: TelegramError, transient: bool) -> None:
+    assert transient_delete_failure(error) is transient
+
+
+# PTB 22.2+ warns while building ``RetryAfter`` (see moderation_api).
+@pytest.mark.filterwarnings("ignore::telegram.warnings.PTBDeprecationWarning")
+def test_rate_limit_is_not_transient() -> None:
+    # Rate limiting means we send too much; it stays on the alerted path.
+    assert transient_delete_failure(RetryAfter(5)) is False
+    assert expected_delete_failure(RetryAfter(5)) is None
 
 
 @pytest.mark.parametrize(
