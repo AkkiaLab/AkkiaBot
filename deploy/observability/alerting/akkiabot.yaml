@@ -216,5 +216,7 @@ groups:
         annotations:
           summary: 生产环境删除系统消息时出现未知失败
           description: >-
-            最近 5 分钟出现 failed to delete service message 日志。
+            最近 5 分钟出现 failed to delete service message 日志（Bot API 返回了未识别的错误或限流）。
+            超时、连接错误和 Telegram 5xx 属于瞬时网络失败，记为 service message delete transient failure，
+            不触发本规则；持续的网络问题由 bot 停止接收 update、handler 错误率告警覆盖。
             在 Loki 中查看生产 app 的 warning 日志，通过 trace_id 查找上下文。

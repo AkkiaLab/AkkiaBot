@@ -154,6 +154,8 @@ dashboard 名为 **AkkiaBot**，顶部变量依次是数据源、`env`、日志�
 
 删除系统消息的告警只匹配 JSON 日志的 `message` 字段。预期删除失败和验证码提示删除失败各有独立的日志消息。
 
+超时、连接错误和 Telegram 返回的 5xx（PTB 的 `NetworkError`，不含 `BadRequest`）属于瞬时网络失败：记为 warning `service message delete transient failure`，只带异常类名，仍计入 `telegram_api_errors_total{method="deleteMessage"}`，但不触发上表的告警，因为单次出现无需处理。网络持续异常时，polling 同样失败，handler 调用 Telegram 时出错，由“bot 停止接收 update”和“handler 错误率升高”两条告警覆盖。
+
 告警依赖的带标签计数器在进程启动时就以 0 导出：`rate()` / `increase()` 看不到“首次出现就已经是 1”的序列，否则重启后第一次错误会被漏算。`handler_errors_total` 和 `handler_duration_seconds` 的 `handler` 序列在 `track_handler` 装饰（即 handler 注册）时创建，新增 handler 无需另外登记；`antispam_llm_errors_total` 的 `error` 取值来自 `akkiabot_antispam.FAIL_OPEN_ERRORS`（分类器 `FailOpenError` 的全部取值）；`captcha_client_events_total`、`captcha_client_event_rejects_total` 的取值来自事件接口的枚举（`services/captcha_telemetry.py`），由 `CaptchaService` 创建时导出。给告警新增带标签的计数器时，按同样方式从取值的来源预先初始化。
 
 边界：预初始化只保证序列在进程中以 0 创建。若 Alloy（抓取间隔 30 秒）在第一次错误发生前采到 0，且查询窗口内同时包含错误前后的样本，`increase()` / `rate()` 可以识别该增量；这是本改动的保证范围。新进程在第一次被抓取之前就出错时，第一个样本已经大于 0，结果取决于查询窗口内重启前的样本，不作保证：新值小于旧值（计数器重置）时计入；新值大于旧值时只计差值，例如旧值和新值都是 1 时漏算；窗口内没有旧样本（停机时间长于窗口，或全新环境）时也漏算。这些情况用 promtool 单元测试固定在 `deploy/observability/tests/counter-prewarm.test.yaml`，`just promql-test` 运行（需要 docker，使用开发栈同一个 otel-lgtm 镜像中的 promtool）。

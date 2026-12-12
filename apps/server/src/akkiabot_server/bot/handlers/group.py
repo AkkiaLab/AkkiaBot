@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from telegram import Message, Update
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError
 
 from akkiabot_core.observability import count_telegram_api_error
 from akkiabot_server.bot.deps import get_deps
@@ -45,6 +45,11 @@ async def record_group_message(update: Update, context: Context) -> None:
     await get_deps(context).messages.record(to_incoming(message, is_service=False))
 
 
+#: Log message for unknown failures; the service-message alert rule matches it.
+DELETE_FAILED = "failed to delete service message"
+#: Log message for transient network failures; deliberately not alerted on.
+DELETE_TRANSIENT_FAILURE = "service message delete transient failure"
+
 # Bot API error descriptions that mean the notice cannot or need not be
 # deleted, mapped to the reason we log. They come from the group's own setup,
 # Telegram's deletion limits, or someone else acting first; nothing on our side
@@ -62,14 +67,27 @@ _EXPECTED_FORBIDDEN: tuple[tuple[str, str], ...] = (
 )
 
 
+def transient_delete_failure(exc: TelegramError) -> bool:
+    """Whether deleting a service message failed for a transient network reason.
+
+    Timeouts, connection errors and 5xx answers from Telegram all surface as
+    PTB's ``NetworkError`` (``TimedOut`` is a subclass). ``BadRequest`` also
+    derives from ``NetworkError`` but is a definite answer from the Bot API, so
+    it is excluded. A single occurrence needs no action; a lasting network
+    problem also stalls polling and raises handler errors, which have their own
+    alerts.
+    """
+    return isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+
+
 def expected_delete_failure(exc: TelegramError) -> str | None:
     """Why deleting a service message failed, if that is expected.
 
     Returns a short reason (``already_deleted``, ``no_permission``,
     ``not_deletable``, ``bot_not_in_chat``) for failures caused by the group's
     configuration, Telegram's deletion limits or the notice already being gone,
-    and ``None`` for real failures (network errors, timeouts, rate limits,
-    unknown Bot API errors) that need attention.
+    and ``None`` otherwise: transient network failures (see
+    :func:`transient_delete_failure`), rate limits and unknown Bot API errors.
     """
     if isinstance(exc, Forbidden):
         known = _EXPECTED_FORBIDDEN
@@ -99,10 +117,21 @@ async def handle_service_message(update: Update, context: Context) -> None:
         await message.delete()
     except TelegramError as exc:
         reason = expected_delete_failure(exc)
-        if reason is None:
+        if reason is None and transient_delete_failure(exc):
+            count_telegram_api_error("deleteMessage")
+            # The error text may quote the httpx error or the response body,
+            # so only class names are logged (as for polling errors).
+            extra: dict[str, object] = {
+                "message_id": message.message_id,
+                "error": type(exc).__name__,
+            }
+            if exc.__cause__ is not None:
+                extra["cause"] = type(exc.__cause__).__name__
+            logger.warning(DELETE_TRANSIENT_FAILURE, extra=extra)
+        elif reason is None:
             count_telegram_api_error("deleteMessage")
             logger.warning(
-                "failed to delete service message",
+                DELETE_FAILED,
                 extra={"message_id": message.message_id, "error": str(exc)},
             )
         else:
