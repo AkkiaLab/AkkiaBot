@@ -228,14 +228,17 @@ def _raise_timeout(_params: dict[str, Any]) -> Any:
 
 
 def _raise_connection_error(_params: dict[str, Any]) -> Any:
-    raise NetworkError("httpx.ConnectError: connection refused")
+    # What PTB's HTTPXRequest raises for a transport error other than a timeout.
+    raise NetworkError("httpx.ConnectError: connection refused") from httpx.ConnectError(
+        "connection refused"
+    )
 
 
 @pytest.mark.parametrize(
     ("respond", "error", "cause"),
     [
         (_raise_timeout, "TimedOut", "ReadTimeout"),
-        (_raise_connection_error, "NetworkError", None),
+        (_raise_connection_error, "NetworkError", "ConnectError"),
     ],
 )
 async def test_transient_delete_failure_is_not_the_alerted_warning(
@@ -268,30 +271,55 @@ async def test_transient_delete_failure_is_not_the_alerted_warning(
     )
 
 
-@pytest.mark.parametrize("status", [500, 502, 503])
-async def test_server_error_on_delete_is_transient(
+@pytest.mark.parametrize(
+    ("status", "description"),
+    [
+        (500, "Internal Server Error"),
+        (502, "Bad Gateway"),
+        (413, "Request Entity Too Large"),
+        # A 429 without ``retry_after``: PTB raises a bare NetworkError.
+        (429, "Too Many Requests"),
+    ],
+)
+async def test_http_answer_without_own_class_stays_unknown_failure(
     runtime: Runtime,
     api: FakeBotApi,
     updates: UpdateFactory,
     caplog: pytest.LogCaptureFixture,
     status: int,
+    description: str,
 ) -> None:
-    api.fail("deleteMessage", "Internal Server Error", status=status)
+    """PTB maps these answers to a bare ``NetworkError``; they are answers, not
+    transport failures, and keep the alerted warning."""
+    api.fail("deleteMessage", description, status=status)
     with caplog.at_level(logging.INFO):
         await runtime.application.process_update(updates.service_message())
 
-    assert [r for r in caplog.records if r.message == DELETE_FAILED] == []
-    (record,) = [r for r in caplog.records if r.message == DELETE_TRANSIENT_FAILURE]
-    # Only the class name: the description could quote the response body.
-    assert record.__dict__["error"] == "NetworkError"
+    assert [r for r in caplog.records if r.message == DELETE_TRANSIENT_FAILURE] == []
+    (record,) = [r for r in caplog.records if r.message == DELETE_FAILED]
+    assert record.levelno == logging.WARNING
+
+
+def _with_cause(error: TelegramError, cause: BaseException) -> TelegramError:
+    error.__cause__ = cause
+    return error
 
 
 @pytest.mark.parametrize(
     ("error", "transient"),
     [
         (TimedOut(), True),
-        (NetworkError("connection reset"), True),
-        (NetworkError("Internal Server Error"), True),
+        (_with_cause(NetworkError("httpx.ReadError: reset"), httpx.ReadError("reset")), True),
+        (
+            _with_cause(
+                NetworkError("httpx.RemoteProtocolError: closed"),
+                httpx.RemoteProtocolError("closed"),
+            ),
+            True,
+        ),
+        # Bare NetworkError: an HTTP answer PTB has no class for (5xx, 413…).
+        (NetworkError("Internal Server Error"), False),
+        (_with_cause(NetworkError("Unknown error"), ValueError("bug")), False),
         (BadRequest("Message can't be deleted"), False),
         (BadRequest("Message is too long"), False),
         (Forbidden("Forbidden: some new restriction"), False),

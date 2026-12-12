@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 from telegram import Message, Update
-from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 
 from akkiabot_core.observability import count_telegram_api_error
 from akkiabot_server.bot.deps import get_deps
@@ -47,7 +48,7 @@ async def record_group_message(update: Update, context: Context) -> None:
 
 #: Log message for unknown failures; the service-message alert rule matches it.
 DELETE_FAILED = "failed to delete service message"
-#: Log message for transient network failures; deliberately not alerted on.
+#: Log message for transport failures (timeouts, dropped connections); not alerted on.
 DELETE_TRANSIENT_FAILURE = "service message delete transient failure"
 
 # Bot API error descriptions that mean the notice cannot or need not be
@@ -68,16 +69,18 @@ _EXPECTED_FORBIDDEN: tuple[tuple[str, str], ...] = (
 
 
 def transient_delete_failure(exc: TelegramError) -> bool:
-    """Whether deleting a service message failed for a transient network reason.
+    """Whether deleting a service message failed in transport, before any answer.
 
-    Timeouts, connection errors and 5xx answers from Telegram all surface as
-    PTB's ``NetworkError`` (``TimedOut`` is a subclass). ``BadRequest`` also
-    derives from ``NetworkError`` but is a definite answer from the Bot API, so
-    it is excluded. A single occurrence needs no action; a lasting network
-    problem also stalls polling and raises handler errors, which have their own
-    alerts.
+    True for ``TimedOut`` and for a ``NetworkError`` that PTB raised from an
+    ``httpx.TransportError`` (connection refused or reset, protocol error…).
+    PTB also uses a bare ``NetworkError`` for HTTP answers it has no special
+    class for (5xx, 413, a 429 without ``retry_after``…) and derives
+    ``BadRequest`` from it; those are real answers from the Bot API side, carry
+    no transport cause and stay unknown failures.
     """
-    return isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+    if isinstance(exc, TimedOut):
+        return True
+    return isinstance(exc, NetworkError) and isinstance(exc.__cause__, httpx.TransportError)
 
 
 def expected_delete_failure(exc: TelegramError) -> str | None:
@@ -119,7 +122,7 @@ async def handle_service_message(update: Update, context: Context) -> None:
         reason = expected_delete_failure(exc)
         if reason is None and transient_delete_failure(exc):
             count_telegram_api_error("deleteMessage")
-            # The error text may quote the httpx error or the response body,
+            # The error text may quote the httpx error (e.g. the host),
             # so only class names are logged (as for polling errors).
             extra: dict[str, object] = {
                 "message_id": message.message_id,
