@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from akkiabot_core.observability import REGISTRY
+from akkiabot_server.bot.handlers.group import DELETE_FAILED, DELETE_TRANSIENT_FAILURE
 from scripts import grafana_sync
 from scripts.grafana_sync import (
     DataSource,
@@ -180,6 +181,25 @@ def test_polling_stalled_threshold_matches_docs_and_dashboard() -> None:
     steps = panel["fieldConfig"]["defaults"]["thresholds"]["steps"]
     assert steps[-1] == {"color": "red", "value": 120}
     assert "120 秒" in panel["description"]
+
+
+def test_service_message_delete_rule_matches_unknown_failures_only() -> None:
+    """The rule matches the exact log message the handler uses for unknown
+    failures; transient network failures (timeouts, 5xx) use another message
+    and must not fire it."""
+    rule = next(
+        r
+        for r in load_rule_group()["rules"]
+        if r["uid"] == "akkiabot-service-message-delete-failed"
+    )
+    (query,) = [q for q in rule["data"] if q["datasourceUid"] == "loki"]
+    expr = query["model"]["expr"]
+    assert f'|= "{DELETE_FAILED}"' in expr
+    assert f'log_message="{DELETE_FAILED}"' in expr
+    assert DELETE_TRANSIENT_FAILURE not in expr
+    assert not DELETE_TRANSIENT_FAILURE.startswith(DELETE_FAILED)
+    assert DELETE_FAILED not in DELETE_TRANSIENT_FAILURE
+    assert DELETE_TRANSIENT_FAILURE in rule["annotations"]["description"]
 
 
 def test_alert_rule_metrics_exist() -> None:
