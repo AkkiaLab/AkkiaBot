@@ -665,7 +665,8 @@ async def test_report_requires_reply(runtime: Runtime, api: FakeBotApi, group: G
         group.updates.message("/spam", chat=group.chat, from_user=group.user(MEMBER_ID))
     )
     assert api.sent_texts() == [
-        "此命令需要以回复的方式使用，将举报被回复的成员。\n用法：/spam（回复要举报的消息）"
+        "此命令需要以回复的方式使用，将举报被回复的成员。\n用法：/spam（回复要举报的消息）\n"
+        "如果你已回复某条消息，它可能已被删除（例如已被自动反垃圾处理）。"
     ]
 
 
