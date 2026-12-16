@@ -52,6 +52,17 @@ CHANNEL_WARN = "无法警告频道身份，请使用 /ban 封禁该频道。"
 SELF_TARGET = "不能对机器人自己执行此操作。"
 LOOKUP_FAILED = "获取成员信息失败，请稍后再试。"
 WARN_DISABLED = "请先通过 /config 开启警告功能。"
+# The Bot API drops ``reply_to_message`` when the replied message was already
+# deleted (e.g. removed by the anti-spam check while the sender's client still
+# showed it), so such a reply looks exactly like a plain command.
+REPLY_MAYBE_DELETED = "如果你已回复某条消息，它可能已被删除（例如已被自动反垃圾处理）。"
+
+
+def reply_required(verb: str, usage: str) -> str:
+    """Rejection text for a reply-style command sent without a usable reply."""
+    return (
+        f"此命令需要以回复的方式使用，将{verb}被回复的成员。\n用法：{usage}\n{REPLY_MAYBE_DELETED}"
+    )
 
 
 async def reply(message: Message, text: str, *, parse_mode: str | None = None) -> Message:
@@ -117,7 +128,7 @@ async def resolve(update: Update, context: Context, verb: str, usage: str) -> Re
         return "private"
     target_message = replied_message(message)
     if target_message is None:
-        await reply(message, f"此命令需要以回复的方式使用，将{verb}被回复的成员。\n用法：{usage}")
+        await reply(message, reply_required(verb, usage))
         return "usage"
     if message.sender_chat is not None:
         await reply(message, ANONYMOUS_ACTOR)

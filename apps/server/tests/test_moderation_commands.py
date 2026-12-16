@@ -207,7 +207,8 @@ async def test_ban_requires_a_reply(
 ) -> None:
     await runtime.application.process_update(group.command("/ban", by=OWNER_ID))
     assert api.sent_texts() == [
-        "此命令需要以回复的方式使用，将封禁被回复的成员。\n用法：/ban（回复要封禁的成员的消息）"
+        "此命令需要以回复的方式使用，将封禁被回复的成员。\n用法：/ban（回复要封禁的成员的消息）\n"
+        "如果你已回复某条消息，它可能已被删除（例如已被自动反垃圾处理）。"
     ]
     assert api.calls_to("getChatMember") == []
 
@@ -363,6 +364,21 @@ async def test_warn_requires_the_switch(
         group.command("/warn", by=OWNER_ID, reply_to=group.said(TARGET_ID))
     )
     assert api.sent_texts() == ["请先通过 /config 开启警告功能。"]
+    assert api.calls_to("getChatMember") == []
+
+
+async def test_warn_requires_a_reply(
+    runtime: Runtime, api: FakeBotApi, group: Group, members: dict[int, dict[str, Any]]
+) -> None:
+    # A reply to an already deleted message reaches the bot without
+    # ``reply_to_message``: the hint tells the user why nothing was found.
+    await _enable_warn(runtime, group)
+    api.clear()
+    await runtime.application.process_update(group.command("/warn", by=OWNER_ID))
+    assert api.sent_texts() == [
+        "此命令需要以回复的方式使用，将警告被回复的成员。\n用法：/warn（回复要警告的成员的消息）\n"
+        "如果你已回复某条消息，它可能已被删除（例如已被自动反垃圾处理）。"
+    ]
     assert api.calls_to("getChatMember") == []
 
 
