@@ -141,6 +141,8 @@ def test_alert_rules_cover_required_conditions() -> None:
         "akkiabot-llm-errors",
         "akkiabot-captcha-widget-errors",
         "akkiabot-service-message-delete-failed",
+        "akkiabot-channel-lookup-failed",
+        "akkiabot-channel-ban-failed",
     }
     for rule in rules.values():
         ref_ids = {q["refId"] for q in rule["data"]}
@@ -200,6 +202,43 @@ def test_service_message_delete_rule_matches_unknown_failures_only() -> None:
     assert not DELETE_TRANSIENT_FAILURE.startswith(DELETE_FAILED)
     assert DELETE_FAILED not in DELETE_TRANSIENT_FAILURE
     assert DELETE_TRANSIENT_FAILURE in rule["annotations"]["description"]
+
+
+@pytest.mark.parametrize(
+    ("uid", "method", "messages"),
+    [
+        (
+            "akkiabot-channel-lookup-failed",
+            "getChat",
+            [
+                "antispam: linked channel lookup failed, not checking",
+                "moderation: member or linked channel lookup failed",
+            ],
+        ),
+        (
+            "akkiabot-channel-ban-failed",
+            "banChatSenderChat",
+            [
+                "antispam: telegram call failed",
+                "ban failed",
+                "antispam: ban after report failed",
+            ],
+        ),
+    ],
+)
+def test_channel_alerts_count_repeated_failures(uid: str, method: str, messages: list[str]) -> None:
+    rule = next(r for r in load_rule_group()["rules"] if r["uid"] == uid)
+    query, threshold = rule["data"]
+    expr = query["model"]["expr"]
+    assert query["model"]["queryType"] == "instant"
+    assert '{env="production",service="app",level="warning"}' in expr
+    assert f'api_method="{method}"' in expr
+    assert all(message in expr for message in messages)
+    assert "[15m]" in expr
+    assert expr.endswith("or vector(0)")
+    assert threshold["model"]["conditions"][0]["evaluator"] == {"type": "gt", "params": [2]}
+    assert rule["for"] == "2m"
+    assert rule["noDataState"] == "OK"
 
 
 def test_alert_rule_metrics_exist() -> None:
@@ -300,7 +339,12 @@ def test_rule_group_payload_swaps_datasource() -> None:
         uids = {q["datasourceUid"] for q in rule["data"]}
         datasource = (
             "grafanacloud-logs"
-            if rule["uid"] == "akkiabot-service-message-delete-failed"
+            if rule["uid"]
+            in {
+                "akkiabot-service-message-delete-failed",
+                "akkiabot-channel-lookup-failed",
+                "akkiabot-channel-ban-failed",
+            }
             else "grafanacloud-prom"
         )
         assert uids == {datasource, "__expr__"}
@@ -376,14 +420,14 @@ def test_sync_uploads_dashboards_and_rules(capsys: pytest.CaptureFixture[str]) -
     assert variables["loki"]["current"]["value"] == "grafanacloud-logs"
     _, _, rules = fake.requests[4]
     uids = [r["uid"] for r in rules["rules"]]
-    assert len(uids) == 8
+    assert len(uids) == 10
     assert all(r["labels"]["akkiabot_rule"] == r["uid"] for r in rules["rules"])
     assert uids[-2:] == [  # default expected envs
         "akkiabot-env-missing-staging",
         "akkiabot-env-missing-production",
     ]
     out = capsys.readouterr().out
-    assert "8 rules" in out
+    assert "10 rules" in out
     assert "fake-grafana-token" not in out
 
 
@@ -975,12 +1019,21 @@ def test_expected_rules_cover_every_critical_rule_per_env() -> None:
 
 
 @pytest.mark.usefixtures("grafana_env")
-def test_routes_check_respects_fixed_rule_environment(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(
+    "uid",
+    [
+        "akkiabot-service-message-delete-failed",
+        "akkiabot-channel-lookup-failed",
+        "akkiabot-channel-ban-failed",
+    ],
+)
+def test_routes_check_respects_fixed_rule_environment(
+    uid: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     config = grafana_sync.load_notifications()
     fake = RoutesGrafana(grafana_sync.merge_policy_tree(EXISTING_TREE, config))
     argv = ["routes", "--env", "staging", "--env", "production"]
     assert grafana_sync.main(argv, transport=httpx.MockTransport(fake)) == 0
-    uid = "akkiabot-service-message-delete-failed"
     assert [line for line in capsys.readouterr().out.splitlines() if uid in line] == [
         f"ok   production {uid} (warning): akkiabot-dispatch, akkiabot-gotify"
     ]

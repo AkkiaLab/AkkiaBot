@@ -559,7 +559,13 @@ class AntiSpamGuard:
                 sender_chat=report.target_is_channel,
             )
         except (ModerationApiError, RateLimitedError):
-            logger.warning("antispam: ban after report failed", exc_info=True)
+            logger.warning(
+                "antispam: ban after report failed",
+                extra={
+                    "method": "banChatSenderChat" if report.target_is_channel else "banChatMember"
+                },
+                exc_info=True,
+            )
             await self._edit(
                 api,
                 report,

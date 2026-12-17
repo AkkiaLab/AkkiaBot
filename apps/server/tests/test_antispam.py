@@ -1239,3 +1239,18 @@ async def test_member_report_of_a_channel_identity(
     assert api.calls_to("banChatMember") == []
     (edit,) = api.calls_to("editMessageText")
     assert edit["text"] == "举报成立：判定为垃圾信息，已封禁 Sp…el，删除了 1 条消息。"
+
+
+@pytest.mark.usefixtures("members", "chats")
+async def test_channel_report_logs_failed_ban_method(
+    api: FakeBotApi, llm: FakeLlm, group: Group, caplog: pytest.LogCaptureFixture
+) -> None:
+    target = await _as_channel(group, SPAM_CHANNEL)
+    api.fail("banChatSenderChat", "Bad Request: failed")
+    llm.queue(verdict_json(True, "ad"))
+    await _report(group, MEMBER_ID, target)
+    assert [
+        vars(r)["method"]
+        for r in caplog.records
+        if r.getMessage() == "antispam: ban after report failed"
+    ] == ["banChatSenderChat"]
