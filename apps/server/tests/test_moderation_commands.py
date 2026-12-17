@@ -644,3 +644,27 @@ async def test_rejection_after_the_command_vanished(
     assert api.calls_to("banChatMember") == []
     assert api.sent_texts() == ["你没有权限封禁成员：仅群主或具有封禁成员权限的管理员可用。"]
     assert _reply_parameters(api.calls_to("sendMessage")[0])["allow_sending_without_reply"]
+
+
+@pytest.mark.usefixtures("members", "linked")
+@pytest.mark.parametrize(
+    ("method", "message"),
+    [
+        ("getChatMember", "moderation: member or linked channel lookup failed"),
+        ("getChat", "moderation: member or linked channel lookup failed"),
+        ("banChatSenderChat", "ban failed"),
+    ],
+)
+async def test_channel_command_logs_failed_method(
+    runtime: Runtime,
+    api: FakeBotApi,
+    group: Group,
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    message: str,
+) -> None:
+    api.fail(method, "Bad Request: failed")
+    await runtime.application.process_update(
+        group.command("/ban", by=OWNER_ID, reply_to=_as(group, SPAM_CHANNEL))
+    )
+    assert [vars(r)["method"] for r in caplog.records if r.getMessage() == message] == [method]

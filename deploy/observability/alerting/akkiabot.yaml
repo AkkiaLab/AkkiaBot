@@ -221,3 +221,73 @@ groups:
             只有同时导致轮询失败或未捕获的 handler 错误时，才会由 bot 停止接收 update、handler 错误率告警发现，
             仅 deleteMessage 持续传输失败时没有告警（见 docs/observability.md）。
             在 Loki 中查看生产 app 的 warning 日志，通过 trace_id 查找上下文。
+
+      - uid: akkiabot-channel-lookup-failed
+        title: 关联频道查询反复失败
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: loki
+            model:
+              refId: A
+              queryType: instant
+              expr: >-
+                sum(count_over_time({env="production",service="app",level="warning"}
+                |= "linked channel lookup failed"
+                | json log_message="message", api_method="method"
+                | __error__=""
+                | log_message="antispam: linked channel lookup failed, not checking"
+                or (log_message="moderation: member or linked channel lookup failed" and api_method="getChat") [15m]))
+                or vector(0)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{ evaluator: { type: gt, params: [2] } }]
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels: { severity: warning, service: akkiabot, env: production }
+        annotations:
+          summary: 生产环境关联频道查询反复失败（15 分钟内至少 3 次，持续 2 分钟）
+          description: >-
+            getChat 失败，自动反垃圾会跳过频道消息，管理命令会中止。检查 Telegram 连通性和群访问权限。
+            在 Loki 中筛选生产 app 的 warning 日志，按 trace_id 查看上下文。
+
+      - uid: akkiabot-channel-ban-failed
+        title: 外部频道封禁反复失败
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: loki
+            model:
+              refId: A
+              queryType: instant
+              expr: >-
+                sum(count_over_time({env="production",service="app",level="warning"}
+                |= "banChatSenderChat"
+                | json log_message="message", api_method="method"
+                | __error__=""
+                | api_method="banChatSenderChat"
+                | log_message=~"antispam: telegram call failed|ban failed|antispam: ban after report failed" [15m]))
+                or vector(0)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{ evaluator: { type: gt, params: [2] } }]
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        labels: { severity: warning, service: akkiabot, env: production }
+        annotations:
+          summary: 生产环境外部频道封禁反复失败（15 分钟内至少 3 次，持续 2 分钟）
+          description: >-
+            banChatSenderChat 最终失败，外部频道可能仍能发言。检查机器人封禁权限、限流和 Telegram 连通性。
+            在 Loki 中筛选生产 app 的 warning 日志，按 trace_id 查看上下文。
