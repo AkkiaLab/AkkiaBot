@@ -33,17 +33,30 @@ def _check(label: str, probe: Callable[[], bool]) -> None:
     print(f"staging 冒烟通过（{label}）", flush=True)
 
 
-def run(sha: str, target: deploy.Target, client: httpx.Client) -> None:
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise ReleaseError("staging 冒烟要求完整 commit SHA")
-    if target.name != "staging" or target.webapp_version_url is None:
-        raise ReleaseError("staging 冒烟要求 staging 后端及 Mini App")
-    webapp_version_url = target.webapp_version_url
-    origin = webapp_version_url.removesuffix("/version.json")
-    captcha_api = target.health_url.removesuffix("/readyz") + "/api/v1/captcha"
+def _frontend_version_error(client: httpx.Client, url: str, sha: str) -> str | None:
+    try:
+        response = client.get(url, headers={"Cache-Control": "no-cache"})
+    except (httpx.HTTPError, httpx.InvalidURL, OSError) as error:
+        return f"version.json 请求异常（{type(error).__name__}）"
+    if response.status_code != 200:
+        return f"version.json HTTP {response.status_code}"
+    try:
+        version = response.json()
+    except ValueError:
+        return "version.json JSON 解析失败"
+    if not isinstance(version, dict):
+        return "version.json JSON 根节点不是对象"
+    environment_matches = version.get("environment") == "staging"
+    sha_matches = version.get("sha") == sha
+    if environment_matches and sha_matches:
+        return None
+    environment_result = "匹配" if environment_matches else "不匹配"
+    sha_result = "匹配" if sha_matches else "不匹配"
+    return f"version.json 环境{environment_result}，SHA 与预期{sha_result}"
 
-    def same_version() -> bool:
-        frontend = client.get(webapp_version_url, headers={"Cache-Control": "no-cache"})
+
+def _backend_version_error(target: deploy.Target, sha: str) -> str | None:
+    try:
         compose = subprocess.run(  # noqa: S603
             deploy.host_shell(
                 target, "docker compose ps --status running --format '{{.Image}}' app"
@@ -53,13 +66,38 @@ def run(sha: str, target: deploy.Target, client: httpx.Client) -> None:
             check=False,
             timeout=15,
         )
-        return (
-            frontend.status_code == 200
-            and frontend.json().get("environment") == "staging"
-            and frontend.json().get("sha") == sha
-            and compose.returncode == 0
-            and compose.stdout.strip().endswith(f":{sha}")
-        )
+    except subprocess.TimeoutExpired:
+        return "Compose 查询等待超过 15 秒"
+    except (OSError, UnicodeError) as error:
+        return f"Compose 查询异常（{type(error).__name__}）"
+    if compose.returncode != 0:
+        return f"Compose 查询失败（退出码 {compose.returncode}）"
+    if not compose.stdout.strip().endswith(f":{sha}"):
+        return "Compose 退出码 0，运行镜像标签与预期不匹配"
+    return None
+
+
+def run(sha: str, target: deploy.Target, client: httpx.Client) -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ReleaseError("staging 冒烟要求完整 commit SHA")
+    if target.name != "staging" or target.webapp_version_url is None:
+        raise ReleaseError("staging 冒烟要求 staging 后端及 Mini App")
+    webapp_version_url = target.webapp_version_url
+    origin = webapp_version_url.removesuffix("/version.json")
+    captcha_api = target.health_url.removesuffix("/readyz") + "/api/v1/captcha"
+
+    def check_versions(label: str) -> None:
+        def same_version() -> bool:
+            frontend_error = _frontend_version_error(client, webapp_version_url, sha)
+            backend_error = _backend_version_error(target, sha)
+            # The deployment runner forwards only lines with this prefix.
+            if frontend_error:
+                print(f"staging 冒烟诊断（{label}，前端）{frontend_error}", flush=True)
+            if backend_error:
+                print(f"staging 冒烟诊断（{label}，后端）{backend_error}", flush=True)
+            return frontend_error is None and backend_error is None
+
+        _check(label, same_version)
 
     def ready() -> bool:
         response = client.get(target.health_url)
@@ -129,7 +167,7 @@ def run(sha: str, target: deploy.Target, client: httpx.Client) -> None:
                 return False
             time.sleep(3)
 
-    _check("前后端 SHA（开始）", same_version)
+    check_versions("前后端 SHA（开始）")
     _check("/readyz", ready)
     _check("Mini App CORS", cors)
     _check(
@@ -144,7 +182,7 @@ def run(sha: str, target: deploy.Target, client: httpx.Client) -> None:
     )
     _check("Telegram 测试端点 getMe", bot_identity)
     _check("Loki 收到本次 staging 日志", loki)
-    _check("前后端 SHA（结束）", same_version)
+    check_versions("前后端 SHA（结束）")
 
 
 def _has_log(payload: dict[str, Any]) -> bool:
