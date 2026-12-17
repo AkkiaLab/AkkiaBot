@@ -149,9 +149,11 @@ async def resolve(update: Update, context: Context, verb: str, usage: str) -> Re
         return "unsupported_target"
 
     api = PtbModerationApi(context.bot)
+    lookup_method = "getChatMember"
     try:
         actor_info = await api.get_member(chat.id, actor.id)
         if sender_chat is not None:
+            lookup_method = "getChat"
             linked = await get_deps(context).linked_channels.get(api, chat.id)
             if linked == sender_chat.id:
                 await reply(message, UNSUPPORTED_TARGET)
@@ -166,7 +168,11 @@ async def resolve(update: Update, context: Context, verb: str, usage: str) -> Re
             # means the target's rights are unknown, so never assume "plain member".
             target_info = await api.get_member(chat.id, user.id)
     except (ModerationApiError, RateLimitedError):
-        logger.warning("moderation: member or linked channel lookup failed", exc_info=True)
+        logger.warning(
+            "moderation: member or linked channel lookup failed",
+            extra={"method": lookup_method},
+            exc_info=True,
+        )
         await reply(message, LOOKUP_FAILED)
         return "failed"
 
@@ -217,7 +223,11 @@ async def execute_ban(request: Request, context: Context, *, note: str = "") -> 
             sender_chat=request.target.is_channel,
         )
     except (ModerationApiError, RateLimitedError):
-        logger.warning("ban failed", exc_info=True)
+        logger.warning(
+            "ban failed",
+            extra={"method": "banChatSenderChat" if request.target.is_channel else "banChatMember"},
+            exc_info=True,
+        )
         await reply(request.message, "封禁失败，请确认机器人具有封禁成员权限。")
         return "failed"
     text = mention(request.target) + _e(f" 已被封禁{note}，删除了 {result.purge.deleted} 条消息。")
