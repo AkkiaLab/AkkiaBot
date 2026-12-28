@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
 import openai
@@ -45,6 +46,13 @@ type StructuredOutput = Literal["auto", "json_schema", "off"]
 
 GENERATION_NAME = "antispam.classify"
 _DIGITS = re.compile(r"\d+")
+
+ERROR_MESSAGE_MAX_CHARS = 160
+"""Upstream error messages are cut to this length before being logged."""
+_KEY_LIKE = re.compile(r"(?i)\b(?:sk-[\w-]{4,}|bearer\s+\S+)")
+_WHITESPACE = re.compile(r"\s+")
+# OpenAI sends ``x-request-id``; one-api / new-api style gateways their own header.
+_REQUEST_ID_HEADERS = ("x-request-id", "x-oneapi-request-id")
 
 
 class ClassifierSettings(BaseModel):
@@ -113,6 +121,62 @@ def _strip_fence(content: str) -> str:
     return text
 
 
+def _error_message(exc: openai.APIError, secrets: Iterable[str]) -> str:
+    """Short, single-line upstream message with credentials masked.
+
+    Prefers the ``error.message`` field of the response body over the SDK's
+    ``Error code: …`` text; gateways may echo (parts of) the API key there, so
+    the configured key and anything shaped like ``sk-…`` / ``Bearer …`` is
+    replaced before truncation.
+    """
+    body = exc.body
+    message = body.get("message") if isinstance(body, dict) else None
+    text = message if isinstance(message, str) and message else exc.message
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    text = _KEY_LIKE.sub("***", text)
+    text = _WHITESPACE.sub(" ", text).strip()
+    if len(text) > ERROR_MESSAGE_MAX_CHARS:
+        text = text[: ERROR_MESSAGE_MAX_CHARS - 1] + "…"
+    return text
+
+
+def api_error_fields(exc: openai.APIError, *, secrets: Iterable[str] = ()) -> dict[str, Any]:
+    """Log fields that tell LLM API failures apart (quota, ban, model access, network…).
+
+    Always ``error_type`` (exception class) and ``error_message`` (see
+    :func:`_error_message`); ``status_code``, ``error_code`` (upstream
+    ``error.code``) and ``request_id`` only when the error carries them —
+    network errors and timeouts have no response. Never includes the request
+    (prompt, user text) or headers other than the request id.
+    """
+    fields: dict[str, Any] = {"error_type": type(exc).__name__}
+    if isinstance(exc, openai.APIStatusError):
+        fields["status_code"] = exc.status_code
+        request_id = next(
+            (exc.response.headers[h] for h in _REQUEST_ID_HEADERS if exc.response.headers.get(h)),
+            None,
+        )
+        if request_id:
+            fields["request_id"] = request_id
+    if exc.code:
+        fields["error_code"] = exc.code
+    fields["error_message"] = _error_message(exc, secrets)
+    return fields
+
+
+def _describe(fields: dict[str, Any]) -> str:
+    """One-line form of :func:`api_error_fields` for the Langfuse status message."""
+    extra = " ".join(
+        f"{key}={fields[key]}"
+        for key in ("status_code", "error_code", "request_id")
+        if key in fields
+    )
+    head = f"{fields['error_type']} {extra}" if extra else fields["error_type"]
+    return f"{head}: {fields['error_message']}"
+
+
 def _usage(completion: Any) -> Usage | None:
     usage = getattr(completion, "usage", None)
     if usage is None:
@@ -153,7 +217,7 @@ class AntiSpamClassifier:
         except TimeoutError:
             return self._fail_open("timeout")
         except openai.APIError as exc:
-            logger.warning("antispam: llm api error", extra={"error_type": type(exc).__name__})
+            logger.warning("antispam: llm api error", extra=self._error_fields(exc))
             return self._fail_open("api_error")
         except AnswerParseError:
             logger.warning("antispam: unparsable llm answer")
@@ -166,11 +230,13 @@ class AntiSpamClassifier:
         if self._structured:
             try:
                 return await self._ask(content, structured=True)
-            except _StructuredUnsupportedError:
+            except _StructuredUnsupportedError as exc:
                 self._structured = False
+                cause = exc.__cause__
+                fields = self._error_fields(cause) if isinstance(cause, openai.APIError) else {}
                 logger.warning(
                     "antispam: structured output rejected by the endpoint, using 0/1 answers",
-                    extra={"model": self.settings.model},
+                    extra={"model": self.settings.model, **fields},
                 )
         return await self._ask(content, structured=False)
 
@@ -207,9 +273,12 @@ class AntiSpamClassifier:
             answer = completion.choices[0].message.content or ""
             verdict = self._verdict(answer, structured=structured)
         except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-            generation.end(error=type(exc).__name__)
+            generation.end(error=_describe(self._error_fields(exc)))
             if structured and self.settings.structured_output == "auto":
                 raise _StructuredUnsupportedError from exc
+            raise
+        except openai.APIError as exc:
+            generation.end(output=answer, error=_describe(self._error_fields(exc)))
             raise
         except BaseException as exc:  # timeouts arrive as CancelledError
             generation.end(output=answer, error=type(exc).__name__)
@@ -220,6 +289,10 @@ class AntiSpamClassifier:
             metadata={"verdict": verdict.model_dump(mode="json")},
         )
         return verdict
+
+    def _error_fields(self, exc: openai.APIError) -> dict[str, Any]:
+        api_key = getattr(self._client, "api_key", None)
+        return api_error_fields(exc, secrets=[api_key] if isinstance(api_key, str) else [])
 
     def _verdict(self, answer: str, *, structured: bool) -> SpamVerdict:
         common = {"prompt_version": self.prompt.version, "model": self.settings.model}
@@ -293,11 +366,13 @@ def build_client(
 
 
 __all__ = [
+    "ERROR_MESSAGE_MAX_CHARS",
     "GENERATION_NAME",
     "AnswerParseError",
     "AntiSpamClassifier",
     "ClassifierSettings",
     "StructuredOutput",
+    "api_error_fields",
     "build_client",
     "parse_structured_answer",
     "parse_text_answer",

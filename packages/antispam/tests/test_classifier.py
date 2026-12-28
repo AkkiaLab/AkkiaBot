@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,9 +20,9 @@ from akkiabot_antispam import (
     Usage,
     VerdictSource,
 )
-from akkiabot_antispam.classifier import parse_text_answer
+from akkiabot_antispam.classifier import ERROR_MESSAGE_MAX_CHARS, parse_text_answer
 from akkiabot_antispam.prompts import DEFAULT_PROMPT_VERSION, user_message
-from akkiabot_antispam.testing import FakeLlm, completion, error
+from akkiabot_antispam.testing import MOCK_API_KEY, FakeLlm, completion, error
 
 
 def bad_request() -> httpx2.Response:
@@ -191,7 +192,9 @@ async def test_auto_falls_back_to_digits_and_remembers(llm: FakeLlm) -> None:
         "text",
         "text",
     ]
-    assert tracer.generations[0].end == {"error": "BadRequestError"}
+    assert tracer.generations[0].end == {
+        "error": "BadRequestError status_code=400: response_format is not supported"
+    }
 
 
 async def test_json_schema_mode_does_not_fall_back(llm: FakeLlm) -> None:
@@ -249,6 +252,127 @@ async def test_api_errors_fail_open(llm: FakeLlm, response: httpx2.Response | Ex
     assert not verdict.is_spam
     assert (verdict.source, verdict.error) == (VerdictSource.FAIL_OPEN, "api_error")
     assert len(llm.requests) == 1  # the SDK does not retry
+
+
+# ------------------------------------------------------- API error log fields
+
+_LOG_FIELDS = ("error_type", "status_code", "error_code", "request_id", "error_message")
+
+
+def _api_error_log(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
+    (record,) = [r for r in caplog.records if r.getMessage() == "antispam: llm api error"]
+    return {key: getattr(record, key) for key in _LOG_FIELDS if hasattr(record, key)}
+
+
+async def test_api_error_logs_status_code_and_request_id(
+    llm: FakeLlm, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm.queue(
+        error(
+            403,
+            "account balance is overdue",
+            code="AccountOverdueError",
+            headers={"x-request-id": "req-test-0001"},
+        )
+    )
+    tracer = FakeTracer()
+    with caplog.at_level(logging.WARNING):
+        verdict = await make(llm, tracer=tracer).classify("看我主页日入2W")
+
+    assert verdict.error == "api_error"
+    assert _api_error_log(caplog) == {
+        "error_type": "PermissionDeniedError",
+        "status_code": 403,
+        "error_code": "AccountOverdueError",
+        "request_id": "req-test-0001",
+        "error_message": "account balance is overdue",
+    }
+    assert tracer.generations[0].end == {
+        "output": None,
+        "error": (
+            "PermissionDeniedError status_code=403 error_code=AccountOverdueError"
+            " request_id=req-test-0001: account balance is overdue"
+        ),
+    }
+
+
+async def test_api_error_request_id_from_gateway_header(
+    llm: FakeLlm, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm.queue(error(429, "slow down", headers={"x-oneapi-request-id": "gw-test-0002"}))
+    with caplog.at_level(logging.WARNING):
+        await make(llm).classify("hello")
+    fields = _api_error_log(caplog)
+    assert (fields["status_code"], fields["request_id"]) == (429, "gw-test-0002")
+    assert "error_code" not in fields
+
+
+@pytest.mark.parametrize(
+    ("response", "error_type", "message"),
+    [
+        (httpx2.ConnectError("refused"), "APIConnectionError", "Connection error."),
+        (httpx2.ReadTimeout("slow"), "APITimeoutError", "Request timed out."),
+    ],
+    ids=["connect", "read-timeout"],
+)
+async def test_api_error_without_response_logs_type_and_message_only(
+    llm: FakeLlm,
+    caplog: pytest.LogCaptureFixture,
+    response: Exception,
+    error_type: str,
+    message: str,
+) -> None:
+    llm.queue(response)
+    with caplog.at_level(logging.WARNING):
+        await make(llm).classify("hello")
+    assert _api_error_log(caplog) == {"error_type": error_type, "error_message": message}
+
+
+async def test_api_error_without_json_body(llm: FakeLlm, caplog: pytest.LogCaptureFixture) -> None:
+    llm.queue(httpx2.Response(502, text="<html>" + "bad gateway " * 100 + "</html>"))
+    with caplog.at_level(logging.WARNING):
+        await make(llm).classify("hello")
+    fields = _api_error_log(caplog)
+    assert fields["status_code"] == 502
+    assert fields["error_message"] == "Error code: 502"  # the raw page is not logged
+
+
+async def test_api_error_message_is_masked_and_truncated(
+    llm: FakeLlm, caplog: pytest.LogCaptureFixture
+) -> None:
+    upstream = (
+        f"invalid token {MOCK_API_KEY} (sk-fake-key-for-tests),\n header Bearer fake-token-for-tests "
+        + "x" * 500
+    )
+    llm.queue(error(401, upstream))
+    tracer = FakeTracer()
+    text = "用户消息正文不应出现在日志里"
+    with caplog.at_level(logging.WARNING):
+        await make(llm, tracer=tracer).classify(text)
+
+    message = _api_error_log(caplog)["error_message"]
+    assert message.startswith("invalid token *** (***), header *** xxx")
+    assert len(message) == ERROR_MESSAGE_MAX_CHARS
+    assert message.endswith("…")
+    logged = caplog.text + repr([vars(r) for r in caplog.records])
+    for leaked in (MOCK_API_KEY, "sk-fake", "fake-token-for-tests", text):
+        assert leaked not in logged
+    assert tracer.generations[0].end is not None
+    assert MOCK_API_KEY not in tracer.generations[0].end["error"]
+
+
+async def test_structured_fallback_logs_rejection(
+    llm: FakeLlm, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm.queue(error(422, "unknown parameter: response_format", code="unsupported_parameter"))
+    with caplog.at_level(logging.WARNING):
+        await make(llm).classify("hello")
+    (record,) = [r for r in caplog.records if "structured output rejected" in r.getMessage()]
+    assert (record.model, record.status_code, record.error_code) == (  # pyright: ignore[reportAttributeAccessIssue]
+        "test-model",
+        422,
+        "unsupported_parameter",
+    )
 
 
 class _SlowCompletions:
