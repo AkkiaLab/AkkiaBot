@@ -47,12 +47,42 @@ type StructuredOutput = Literal["auto", "json_schema", "off"]
 GENERATION_NAME = "antispam.classify"
 _DIGITS = re.compile(r"\d+")
 
-ERROR_MESSAGE_MAX_CHARS = 160
-"""Upstream error messages are cut to this length before being logged."""
-_KEY_LIKE = re.compile(r"(?i)\b(?:sk-[\w-]{4,}|bearer\s+\S+)")
-_WHITESPACE = re.compile(r"\s+")
 # OpenAI sends ``x-request-id``; one-api / new-api style gateways their own header.
 _REQUEST_ID_HEADERS = ("x-request-id", "x-oneapi-request-id")
+# Upstream ``error.code`` and request ids are logged only in this shape; anything
+# else (free text that might echo the request, oversized values) is replaced.
+_ERROR_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_KEY_LIKE = re.compile(r"(?i)^(?:sk|pk|rk)[-_]")
+REDACTED = "[redacted]"
+"""Logged instead of an ``error_code`` / ``request_id`` that fails validation."""
+
+# Summaries are chosen from fixed text, never copied from the upstream message:
+# gateways echo parts of the request (user text) or of the key there.
+_CODE_SUMMARIES: dict[str, str] = {
+    "insufficient_quota": "quota or balance exhausted",
+    "insufficient_user_quota": "quota or balance exhausted",
+    "accountoverdueerror": "quota or balance exhausted",
+    "invalid_api_key": "invalid api key",
+    "account_deactivated": "account disabled",
+    "model_not_found": "model not found or not available",
+    "model_not_available": "model not found or not available",
+    "rate_limit_exceeded": "rate limited",
+    "context_length_exceeded": "input too long",
+    "unsupported_parameter": "parameter not supported",
+    "unsupported_value": "parameter not supported",
+}
+_STATUS_SUMMARIES: dict[int, str] = {
+    400: "bad request",
+    401: "authentication failed",
+    403: "permission denied",
+    404: "not found",
+    408: "request timeout",
+    409: "conflict",
+    413: "request too large",
+    422: "unprocessable request",
+    429: "rate limited",
+}
 
 
 class ClassifierSettings(BaseModel):
@@ -121,36 +151,45 @@ def _strip_fence(content: str) -> str:
     return text
 
 
-def _error_message(exc: openai.APIError, secrets: Iterable[str]) -> str:
-    """Short, single-line upstream message with credentials masked.
-
-    Prefers the ``error.message`` field of the response body over the SDK's
-    ``Error code: …`` text; gateways may echo (parts of) the API key there, so
-    the configured key and anything shaped like ``sk-…`` / ``Bearer …`` is
-    replaced before truncation.
-    """
-    body = exc.body
-    message = body.get("message") if isinstance(body, dict) else None
-    text = message if isinstance(message, str) and message else exc.message
+def _safe_identifier(value: str, pattern: re.Pattern[str], secrets: Iterable[str]) -> str:
+    """``value`` if it is a short identifier that is not (part of) a credential."""
+    if not pattern.fullmatch(value) or _KEY_LIKE.match(value):
+        return REDACTED
     for secret in secrets:
-        if secret:
-            text = text.replace(secret, "***")
-    text = _KEY_LIKE.sub("***", text)
-    text = _WHITESPACE.sub(" ", text).strip()
-    if len(text) > ERROR_MESSAGE_MAX_CHARS:
-        text = text[: ERROR_MESSAGE_MAX_CHARS - 1] + "…"
-    return text
+        if secret and (secret in value or (len(value) >= 8 and value in secret)):
+            return REDACTED
+    return value
+
+
+def _error_summary(exc: openai.APIError) -> str:
+    """Fixed description from the error code, the status or the error class."""
+    if exc.code and (summary := _CODE_SUMMARIES.get(exc.code.lower())):
+        return summary
+    if isinstance(exc, openai.APIStatusError):
+        if exc.status_code >= 500:
+            return "upstream server error"
+        return _STATUS_SUMMARIES.get(exc.status_code, "http error")
+    if isinstance(exc, openai.APITimeoutError):
+        return "request timed out"
+    if isinstance(exc, openai.APIConnectionError):
+        return "connection error"
+    if isinstance(exc, openai.APIResponseValidationError):
+        return "invalid response"
+    return "api error"
 
 
 def api_error_fields(exc: openai.APIError, *, secrets: Iterable[str] = ()) -> dict[str, Any]:
     """Log fields that tell LLM API failures apart (quota, ban, model access, network…).
 
-    Always ``error_type`` (exception class) and ``error_message`` (see
-    :func:`_error_message`); ``status_code``, ``error_code`` (upstream
+    Always ``error_type`` (exception class) and ``error_summary`` (fixed text
+    from :func:`_error_summary`); ``status_code``, ``error_code`` (upstream
     ``error.code``) and ``request_id`` only when the error carries them —
-    network errors and timeouts have no response. Never includes the request
-    (prompt, user text) or headers other than the request id.
+    network errors and timeouts have no response. ``error_code`` and
+    ``request_id`` must look like identifiers and must not contain a key in
+    ``secrets``, otherwise they are logged as :data:`REDACTED`. Nothing from
+    the upstream message, the response body or the request is included.
     """
+    secrets = [secret for secret in secrets if secret]
     fields: dict[str, Any] = {"error_type": type(exc).__name__}
     if isinstance(exc, openai.APIStatusError):
         fields["status_code"] = exc.status_code
@@ -159,10 +198,10 @@ def api_error_fields(exc: openai.APIError, *, secrets: Iterable[str] = ()) -> di
             None,
         )
         if request_id:
-            fields["request_id"] = request_id
+            fields["request_id"] = _safe_identifier(request_id, _REQUEST_ID, secrets)
     if exc.code:
-        fields["error_code"] = exc.code
-    fields["error_message"] = _error_message(exc, secrets)
+        fields["error_code"] = _safe_identifier(exc.code, _ERROR_CODE, secrets)
+    fields["error_summary"] = _error_summary(exc)
     return fields
 
 
@@ -174,7 +213,7 @@ def _describe(fields: dict[str, Any]) -> str:
         if key in fields
     )
     head = f"{fields['error_type']} {extra}" if extra else fields["error_type"]
-    return f"{head}: {fields['error_message']}"
+    return f"{head}: {fields['error_summary']}"
 
 
 def _usage(completion: Any) -> Usage | None:
@@ -366,8 +405,8 @@ def build_client(
 
 
 __all__ = [
-    "ERROR_MESSAGE_MAX_CHARS",
     "GENERATION_NAME",
+    "REDACTED",
     "AnswerParseError",
     "AntiSpamClassifier",
     "ClassifierSettings",

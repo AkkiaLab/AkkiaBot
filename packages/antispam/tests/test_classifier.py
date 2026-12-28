@@ -20,7 +20,7 @@ from akkiabot_antispam import (
     Usage,
     VerdictSource,
 )
-from akkiabot_antispam.classifier import ERROR_MESSAGE_MAX_CHARS, parse_text_answer
+from akkiabot_antispam.classifier import REDACTED, parse_text_answer
 from akkiabot_antispam.prompts import DEFAULT_PROMPT_VERSION, user_message
 from akkiabot_antispam.testing import MOCK_API_KEY, FakeLlm, completion, error
 
@@ -192,9 +192,7 @@ async def test_auto_falls_back_to_digits_and_remembers(llm: FakeLlm) -> None:
         "text",
         "text",
     ]
-    assert tracer.generations[0].end == {
-        "error": "BadRequestError status_code=400: response_format is not supported"
-    }
+    assert tracer.generations[0].end == {"error": "BadRequestError status_code=400: bad request"}
 
 
 async def test_json_schema_mode_does_not_fall_back(llm: FakeLlm) -> None:
@@ -256,7 +254,7 @@ async def test_api_errors_fail_open(llm: FakeLlm, response: httpx2.Response | Ex
 
 # ------------------------------------------------------- API error log fields
 
-_LOG_FIELDS = ("error_type", "status_code", "error_code", "request_id", "error_message")
+_LOG_FIELDS = ("error_type", "status_code", "error_code", "request_id", "error_summary")
 
 
 def _api_error_log(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
@@ -285,13 +283,13 @@ async def test_api_error_logs_status_code_and_request_id(
         "status_code": 403,
         "error_code": "AccountOverdueError",
         "request_id": "req-test-0001",
-        "error_message": "account balance is overdue",
+        "error_summary": "quota or balance exhausted",
     }
     assert tracer.generations[0].end == {
         "output": None,
         "error": (
             "PermissionDeniedError status_code=403 error_code=AccountOverdueError"
-            " request_id=req-test-0001: account balance is overdue"
+            " request_id=req-test-0001: quota or balance exhausted"
         ),
     }
 
@@ -310,8 +308,8 @@ async def test_api_error_request_id_from_gateway_header(
 @pytest.mark.parametrize(
     ("response", "error_type", "message"),
     [
-        (httpx2.ConnectError("refused"), "APIConnectionError", "Connection error."),
-        (httpx2.ReadTimeout("slow"), "APITimeoutError", "Request timed out."),
+        (httpx2.ConnectError("refused"), "APIConnectionError", "connection error"),
+        (httpx2.ReadTimeout("slow"), "APITimeoutError", "request timed out"),
     ],
     ids=["connect", "read-timeout"],
 )
@@ -325,7 +323,7 @@ async def test_api_error_without_response_logs_type_and_message_only(
     llm.queue(response)
     with caplog.at_level(logging.WARNING):
         await make(llm).classify("hello")
-    assert _api_error_log(caplog) == {"error_type": error_type, "error_message": message}
+    assert _api_error_log(caplog) == {"error_type": error_type, "error_summary": message}
 
 
 async def test_api_error_without_json_body(llm: FakeLlm, caplog: pytest.LogCaptureFixture) -> None:
@@ -334,45 +332,92 @@ async def test_api_error_without_json_body(llm: FakeLlm, caplog: pytest.LogCaptu
         await make(llm).classify("hello")
     fields = _api_error_log(caplog)
     assert fields["status_code"] == 502
-    assert fields["error_message"] == "Error code: 502"  # the raw page is not logged
+    assert fields["error_summary"] == "upstream server error"  # the raw page is not logged
 
 
-async def test_api_error_message_is_masked_and_truncated(
+# mock: 人工构造的不可用测试值，不是凭据；模拟上游把 key 回显到错误码 / 请求 ID 里。
+mock_echoed_key = "sk-fake-key-for-tests"
+_ECHOED_TEXT = "用户消息正文不应出现在日志里"
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> str:
+    return caplog.text + repr([vars(r) for r in caplog.records])
+
+
+async def test_api_error_never_logs_upstream_text(
     llm: FakeLlm, caplog: pytest.LogCaptureFixture
 ) -> None:
-    upstream = (
-        f"invalid token {MOCK_API_KEY} (sk-fake-key-for-tests),\n header Bearer fake-token-for-tests "
-        + "x" * 500
+    """Gateways echo the request and the key in ``error.message``: none of it is kept."""
+    llm.queue(
+        error(
+            403,
+            f"blocked: {_ECHOED_TEXT} (key {MOCK_API_KEY}, {mock_echoed_key})",
+            code="some_new_gateway_code",
+        )
     )
-    llm.queue(error(401, upstream))
     tracer = FakeTracer()
-    text = "用户消息正文不应出现在日志里"
     with caplog.at_level(logging.WARNING):
-        await make(llm, tracer=tracer).classify(text)
+        await make(llm, tracer=tracer).classify(_ECHOED_TEXT)
 
-    message = _api_error_log(caplog)["error_message"]
-    assert message.startswith("invalid token *** (***), header *** xxx")
-    assert len(message) == ERROR_MESSAGE_MAX_CHARS
-    assert message.endswith("…")
-    logged = caplog.text + repr([vars(r) for r in caplog.records])
-    for leaked in (MOCK_API_KEY, "sk-fake", "fake-token-for-tests", text):
-        assert leaked not in logged
+    fields = _api_error_log(caplog)
+    assert (fields["error_code"], fields["error_summary"]) == (
+        "some_new_gateway_code",
+        "permission denied",  # unknown code: summary from the status
+    )
     assert tracer.generations[0].end is not None
-    assert MOCK_API_KEY not in tracer.generations[0].end["error"]
+    status = tracer.generations[0].end["error"]
+    for leaked in (_ECHOED_TEXT, MOCK_API_KEY, mock_echoed_key, "blocked"):
+        assert leaked not in _logged(caplog)
+        assert leaked not in status
+
+
+@pytest.mark.parametrize(
+    ("code", "request_id"),
+    [
+        (MOCK_API_KEY, MOCK_API_KEY),  # the configured key itself
+        (mock_echoed_key, f"req-{MOCK_API_KEY}"),  # key-shaped / key inside
+        (_ECHOED_TEXT, "has spaces " * 3),  # free text
+        ("c" * 65, "r" * 129),  # too long
+    ],
+    ids=["configured-key", "key-like", "free-text", "too-long"],
+)
+async def test_api_error_code_and_request_id_are_validated(
+    llm: FakeLlm, caplog: pytest.LogCaptureFixture, code: str, request_id: str
+) -> None:
+    llm.queue(error(403, "denied", code=code, headers={"x-request-id": request_id}))
+    tracer = FakeTracer()
+    with caplog.at_level(logging.WARNING):
+        await make(llm, tracer=tracer).classify("hello")
+
+    fields = _api_error_log(caplog)
+    assert (fields["error_code"], fields["request_id"]) == (REDACTED, REDACTED)
+    assert tracer.generations[0].end is not None
+    for leaked in (code, request_id, MOCK_API_KEY):
+        assert leaked not in _logged(caplog)
+        assert leaked not in tracer.generations[0].end["error"]
 
 
 async def test_structured_fallback_logs_rejection(
     llm: FakeLlm, caplog: pytest.LogCaptureFixture
 ) -> None:
-    llm.queue(error(422, "unknown parameter: response_format", code="unsupported_parameter"))
+    llm.queue(
+        error(422, f"response_format rejected for: {_ECHOED_TEXT}", code="unsupported_parameter")
+    )
+    tracer = FakeTracer()
     with caplog.at_level(logging.WARNING):
-        await make(llm).classify("hello")
+        await make(llm, tracer=tracer).classify(_ECHOED_TEXT)
     (record,) = [r for r in caplog.records if "structured output rejected" in r.getMessage()]
-    assert (record.model, record.status_code, record.error_code) == (  # pyright: ignore[reportAttributeAccessIssue]
+    assert (record.model, record.status_code, record.error_code, record.error_summary) == (  # pyright: ignore[reportAttributeAccessIssue]
         "test-model",
         422,
         "unsupported_parameter",
+        "parameter not supported",
     )
+    assert tracer.generations[0].end == {
+        "error": "UnprocessableEntityError status_code=422 error_code=unsupported_parameter:"
+        " parameter not supported"
+    }
+    assert _ECHOED_TEXT not in _logged(caplog)
 
 
 class _SlowCompletions:

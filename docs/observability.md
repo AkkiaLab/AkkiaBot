@@ -158,15 +158,23 @@ dashboard 名为 **AkkiaBot**，顶部变量依次是数据源、`env`、日志�
 
 单次超时不触发，持续超时仍计入。每分钟评估，达到阈值并保持 2 分钟后通知，窗口内次数降至阈值以下就恢复。日志未送达 Loki 时无法统计。仅同步规则即可识别原有自动检查和自动封禁失败，命令和举报路径需应用同时提供上述方法字段。
 
-“LLM 错误或超时持续出现”触发后，先按计数器的 `error` 标签区分超时、API 错误和无法解析的回答。API 错误对应 warning `antispam: llm api error`，结构化输出被端点拒绝时另有 warning `antispam: structured output rejected by the endpoint, using 0/1 answers`，两者带相同的错误字段：`error_type`（SDK 异常类名，如 `PermissionDeniedError`）、`status_code`（HTTP 状态码）、`error_code`（上游响应体的 `error.code`，如欠费、封禁或模型无权限的错误码）、`request_id`（响应头 `x-request-id`，网关没有时取 `x-oneapi-request-id`，用于到上游或网关日志里查同一次请求）和 `error_message`（上游 `error.message` 摘要：已配置的 API key 和形如 `sk-…`、`Bearer …` 的片段替换为 `***`，合并空白并截断到 160 个字符；响应体不是 JSON 时只有 SDK 的 `Error code: <状态码>`，不记录原始页面）。连接失败和 HTTP 超时没有响应，只有 `error_type` 和 `error_message`；其他字段只在有值时出现。日志不包含请求内容（提示词、消息正文）。查询示例：
+“LLM 错误或超时持续出现”触发后，先按计数器的 `error` 标签区分超时、API 错误和无法解析的回答。API 错误对应 warning `antispam: llm api error`，结构化输出被端点拒绝时另有 warning `antispam: structured output rejected by the endpoint, using 0/1 answers`，两者带相同的错误字段：
+
+- `error_type`：SDK 异常类名，如 `PermissionDeniedError`、`APITimeoutError`。
+- `status_code`：HTTP 状态码。
+- `error_code`：上游响应体的 `error.code`，如欠费、封禁或模型无权限的错误码。
+- `request_id`：响应头 `x-request-id`，网关没有时取 `x-oneapi-request-id`，用于到上游或网关日志里查同一次请求。
+- `error_summary`：固定文案，先按已知错误码（如 `insufficient_quota` → `quota or balance exhausted`），再按状态码（如 403 → `permission denied`、5xx → `upstream server error`），最后按异常类（`connection error`、`request timed out`）生成。
+
+上游的 `error.message` 和响应体不进日志：网关会在其中回显请求内容（消息正文）甚至 API key。`error_code` 只接受 64 个字符以内、`request_id` 只接受 128 个字符以内的标识符（字母、数字和 `_.:-`），且不能含已配置的 API key 或以 `sk-` 等密钥前缀开头，否则记为 `[redacted]`。连接失败和 HTTP 超时没有响应，只有 `error_type` 和 `error_summary`；其他字段只在有值时出现。需要上游原始错误文本时，用 `request_id` 到上游或网关的日志里查。查询示例：
 
 ```logql
-{env="production", service="app"} | json log_message="message", status_code, error_code, request_id, error_message
+{env="production", service="app"} | json log_message="message", status_code, error_code, request_id, error_summary
   | log_message="antispam: llm api error"
-  | line_format "{{.status_code}} {{.error_code}} {{.request_id}} {{.error_message}}"
+  | line_format "{{.status_code}} {{.error_code}} {{.request_id}} {{.error_summary}}"
 ```
 
-Langfuse 中失败的调用以 `ERROR` 级别记录，状态信息是同样字段的单行形式（`PermissionDeniedError status_code=403 error_code=… request_id=…: <摘要>`）。
+Langfuse 中失败的调用以 `ERROR` 级别记录，状态信息是同样字段的单行形式（`PermissionDeniedError status_code=403 error_code=… request_id=…: permission denied`）。
 
 删除系统消息的告警只匹配 JSON 日志的 `message` 字段。预期删除失败和验证码提示删除失败各有独立的日志消息。
 
