@@ -56,10 +56,18 @@ def verdict_json(is_spam: bool, category: str = "ad", confidence: float = 0.9) -
     )
 
 
-def error(status: int, message: str = "test error") -> httpx2.Response:
-    return httpx2.Response(
-        status, json={"error": {"message": message, "type": "invalid_request_error"}}
-    )
+def error(
+    status: int,
+    message: str = "test error",
+    *,
+    code: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx2.Response:
+    """An OpenAI-style error response (``{"error": {"message", "type", "code"}}``)."""
+    body: dict[str, Any] = {"message": message, "type": "invalid_request_error"}
+    if code is not None:
+        body["code"] = code
+    return httpx2.Response(status, json={"error": body}, headers=headers)
 
 
 class FakeLlm:
