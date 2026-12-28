@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
 import openai
@@ -45,6 +46,43 @@ type StructuredOutput = Literal["auto", "json_schema", "off"]
 
 GENERATION_NAME = "antispam.classify"
 _DIGITS = re.compile(r"\d+")
+
+# OpenAI sends ``x-request-id``; one-api / new-api style gateways their own header.
+_REQUEST_ID_HEADERS = ("x-request-id", "x-oneapi-request-id")
+# Upstream ``error.code`` and request ids are logged only in this shape; anything
+# else (free text that might echo the request, oversized values) is replaced.
+_ERROR_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_KEY_LIKE = re.compile(r"(?i)^(?:sk|pk|rk)[-_]")
+REDACTED = "[redacted]"
+"""Logged instead of an ``error_code`` / ``request_id`` that fails validation."""
+
+# Summaries are chosen from fixed text, never copied from the upstream message:
+# gateways echo parts of the request (user text) or of the key there.
+_CODE_SUMMARIES: dict[str, str] = {
+    "insufficient_quota": "quota or balance exhausted",
+    "insufficient_user_quota": "quota or balance exhausted",
+    "accountoverdueerror": "quota or balance exhausted",
+    "invalid_api_key": "invalid api key",
+    "account_deactivated": "account disabled",
+    "model_not_found": "model not found or not available",
+    "model_not_available": "model not found or not available",
+    "rate_limit_exceeded": "rate limited",
+    "context_length_exceeded": "input too long",
+    "unsupported_parameter": "parameter not supported",
+    "unsupported_value": "parameter not supported",
+}
+_STATUS_SUMMARIES: dict[int, str] = {
+    400: "bad request",
+    401: "authentication failed",
+    403: "permission denied",
+    404: "not found",
+    408: "request timeout",
+    409: "conflict",
+    413: "request too large",
+    422: "unprocessable request",
+    429: "rate limited",
+}
 
 
 class ClassifierSettings(BaseModel):
@@ -113,6 +151,71 @@ def _strip_fence(content: str) -> str:
     return text
 
 
+def _safe_identifier(value: str, pattern: re.Pattern[str], secrets: Iterable[str]) -> str:
+    """``value`` if it is a short identifier that is not (part of) a credential."""
+    if not pattern.fullmatch(value) or _KEY_LIKE.match(value):
+        return REDACTED
+    for secret in secrets:
+        if secret and (secret in value or (len(value) >= 8 and value in secret)):
+            return REDACTED
+    return value
+
+
+def _error_summary(exc: openai.APIError) -> str:
+    """Fixed description from the error code, the status or the error class."""
+    if exc.code and (summary := _CODE_SUMMARIES.get(exc.code.lower())):
+        return summary
+    if isinstance(exc, openai.APIStatusError):
+        if exc.status_code >= 500:
+            return "upstream server error"
+        return _STATUS_SUMMARIES.get(exc.status_code, "http error")
+    if isinstance(exc, openai.APITimeoutError):
+        return "request timed out"
+    if isinstance(exc, openai.APIConnectionError):
+        return "connection error"
+    if isinstance(exc, openai.APIResponseValidationError):
+        return "invalid response"
+    return "api error"
+
+
+def api_error_fields(exc: openai.APIError, *, secrets: Iterable[str] = ()) -> dict[str, Any]:
+    """Log fields that tell LLM API failures apart (quota, ban, model access, network…).
+
+    Always ``error_type`` (exception class) and ``error_summary`` (fixed text
+    from :func:`_error_summary`); ``status_code``, ``error_code`` (upstream
+    ``error.code``) and ``request_id`` only when the error carries them —
+    network errors and timeouts have no response. ``error_code`` and
+    ``request_id`` must look like identifiers and must not contain a key in
+    ``secrets``, otherwise they are logged as :data:`REDACTED`. Nothing from
+    the upstream message, the response body or the request is included.
+    """
+    secrets = [secret for secret in secrets if secret]
+    fields: dict[str, Any] = {"error_type": type(exc).__name__}
+    if isinstance(exc, openai.APIStatusError):
+        fields["status_code"] = exc.status_code
+        request_id = next(
+            (exc.response.headers[h] for h in _REQUEST_ID_HEADERS if exc.response.headers.get(h)),
+            None,
+        )
+        if request_id:
+            fields["request_id"] = _safe_identifier(request_id, _REQUEST_ID, secrets)
+    if exc.code:
+        fields["error_code"] = _safe_identifier(exc.code, _ERROR_CODE, secrets)
+    fields["error_summary"] = _error_summary(exc)
+    return fields
+
+
+def _describe(fields: dict[str, Any]) -> str:
+    """One-line form of :func:`api_error_fields` for the Langfuse status message."""
+    extra = " ".join(
+        f"{key}={fields[key]}"
+        for key in ("status_code", "error_code", "request_id")
+        if key in fields
+    )
+    head = f"{fields['error_type']} {extra}" if extra else fields["error_type"]
+    return f"{head}: {fields['error_summary']}"
+
+
 def _usage(completion: Any) -> Usage | None:
     usage = getattr(completion, "usage", None)
     if usage is None:
@@ -153,7 +256,7 @@ class AntiSpamClassifier:
         except TimeoutError:
             return self._fail_open("timeout")
         except openai.APIError as exc:
-            logger.warning("antispam: llm api error", extra={"error_type": type(exc).__name__})
+            logger.warning("antispam: llm api error", extra=self._error_fields(exc))
             return self._fail_open("api_error")
         except AnswerParseError:
             logger.warning("antispam: unparsable llm answer")
@@ -166,11 +269,13 @@ class AntiSpamClassifier:
         if self._structured:
             try:
                 return await self._ask(content, structured=True)
-            except _StructuredUnsupportedError:
+            except _StructuredUnsupportedError as exc:
                 self._structured = False
+                cause = exc.__cause__
+                fields = self._error_fields(cause) if isinstance(cause, openai.APIError) else {}
                 logger.warning(
                     "antispam: structured output rejected by the endpoint, using 0/1 answers",
-                    extra={"model": self.settings.model},
+                    extra={"model": self.settings.model, **fields},
                 )
         return await self._ask(content, structured=False)
 
@@ -207,9 +312,12 @@ class AntiSpamClassifier:
             answer = completion.choices[0].message.content or ""
             verdict = self._verdict(answer, structured=structured)
         except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
-            generation.end(error=type(exc).__name__)
+            generation.end(error=_describe(self._error_fields(exc)))
             if structured and self.settings.structured_output == "auto":
                 raise _StructuredUnsupportedError from exc
+            raise
+        except openai.APIError as exc:
+            generation.end(output=answer, error=_describe(self._error_fields(exc)))
             raise
         except BaseException as exc:  # timeouts arrive as CancelledError
             generation.end(output=answer, error=type(exc).__name__)
@@ -220,6 +328,10 @@ class AntiSpamClassifier:
             metadata={"verdict": verdict.model_dump(mode="json")},
         )
         return verdict
+
+    def _error_fields(self, exc: openai.APIError) -> dict[str, Any]:
+        api_key = getattr(self._client, "api_key", None)
+        return api_error_fields(exc, secrets=[api_key] if isinstance(api_key, str) else [])
 
     def _verdict(self, answer: str, *, structured: bool) -> SpamVerdict:
         common = {"prompt_version": self.prompt.version, "model": self.settings.model}
@@ -294,10 +406,12 @@ def build_client(
 
 __all__ = [
     "GENERATION_NAME",
+    "REDACTED",
     "AnswerParseError",
     "AntiSpamClassifier",
     "ClassifierSettings",
     "StructuredOutput",
+    "api_error_fields",
     "build_client",
     "parse_structured_answer",
     "parse_text_answer",
