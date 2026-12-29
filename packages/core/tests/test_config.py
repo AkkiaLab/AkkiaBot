@@ -47,6 +47,8 @@ def test_loads_groups_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.whois.ipinfo_token is None
     assert s.antispam.exempt_message_count == 3
     assert s.antispam.structured_output == "auto"
+    assert s.antispam.backend == "openai"
+    assert s.decisions.url is None
     assert not s.langfuse.enabled
 
 
@@ -237,3 +239,46 @@ def test_telegram_test_environment_flag(monkeypatch: pytest.MonkeyPatch) -> None
     assert load_settings().telegram.test_environment is False
     monkeypatch.setenv("TELEGRAM_TEST_ENVIRONMENT", "true")
     assert load_settings().telegram.test_environment is True
+
+
+@pytest.mark.usefixtures("required_env")
+def test_decisions_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # mock: 人工构造的不可用测试值，不是凭据。
+    mock_key = "fake-decisions-key-for-tests"
+    monkeypatch.setenv("ANTISPAM_BACKEND", "decisions")
+    monkeypatch.setenv(
+        "DECISIONS_URL",
+        "https://aiplatform.example.test/v1beta1/projects/p/locations/global/decisions",
+    )
+    monkeypatch.setenv("DECISIONS_API_KEY", mock_key)
+    monkeypatch.setenv("DECISIONS_SPAM_THRESHOLD", "0.65")
+    monkeypatch.setenv("DECISIONS_MAX_RETRIES", "0")
+    monkeypatch.setenv("DECISIONS_USER_PROJECT", "quota-project")
+    s = load_settings()
+    assert s.antispam.backend == "decisions"
+    assert str(s.decisions.url).endswith("/locations/global/decisions")
+    assert s.decisions.model == "gemini-decision-2"
+    assert s.decisions.spam_threshold == 0.65
+    assert s.decisions.max_retries == 0
+    assert s.decisions.user_project == "quota-project"
+    assert mock_key in s.secret_values()
+    assert mock_key not in repr(s.redacted())
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("ANTISPAM_BACKEND", "gemini"),
+        ("DECISIONS_SPAM_THRESHOLD", "0"),
+        ("DECISIONS_SPAM_THRESHOLD", "1.2"),
+        ("DECISIONS_MAX_RETRIES", "5"),
+        ("DECISIONS_URL", "not a url"),
+    ],
+)
+@pytest.mark.usefixtures("required_env")
+def test_decisions_settings_rejects_bad_values(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValidationError):
+        load_settings()

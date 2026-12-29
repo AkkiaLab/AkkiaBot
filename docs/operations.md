@@ -105,6 +105,13 @@ flowchart LR
 | `DB_ECHO` | `false` | 打印 SQL，仅用于排障，生产保持关闭。 |
 | `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL` | 空 | OpenAI 兼容接口，反垃圾使用。 |
 | `LLM_TEMPERATURE` | `0` | 每次请求携带的采样温度（0–2），留空即默认值。设为 `none`（或 `omit`）时请求不带 `temperature`，用于只接受默认温度、传入其他值会返回 HTTP 400 的模型。 |
+| `ANTISPAM_BACKEND` | `openai` | 反垃圾分类后端：`openai` 使用 `LLM_*` 的 OpenAI 兼容接口；`decisions` 使用 `DECISIONS_*` 的 Decisions API（如 Gemini Decisions）。未配置所选后端时不做判定。 |
+| `DECISIONS_URL` | 空 | `decisions` 端点的完整地址：直连 Google Cloud（`https://aiplatform.googleapis.com/v1beta1/projects/<project>/locations/global/decisions`），或转发同样请求格式的网关。 |
+| `DECISIONS_API_KEY` | 空 | 以 `Authorization: Bearer` 发送：网关令牌，或 Google Cloud 访问令牌（约一小时过期，直连只适合临时评测）。 |
+| `DECISIONS_MODEL` | `gemini-decision-2` | 请求体中的模型名。 |
+| `DECISIONS_SPAM_THRESHOLD` | `0.5` | `P(spam) = 1 - P(none)` 不低于该值（0–1）时判为垃圾。 |
+| `DECISIONS_MAX_RETRIES` | `1` | `429` / `5xx` 后的额外尝试次数（0–3，指数退避，`Retry-After` 超过 5 秒不重试），全部计入 `ANTISPAM_TIMEOUT`。 |
+| `DECISIONS_USER_PROJECT` | 空 | 可选的 `X-Goog-User-Project` 请求头（配额 / 计费项目）。 |
 | `ANTISPAM_TIMEOUT` | `45` | 单条消息判定的总耗时上限（秒）；超时则放行该消息。 |
 | `ANTISPAM_STRUCTURED_OUTPUT` | `auto` | `auto`：使用 JSON 结构化输出，接口明确拒绝 `response_format` 时退回 0/1 回答（其他 400/422，如 `temperature` 不支持、上下文超长或无说明的错误，不退回，该消息放行）；`json_schema`：只用结构化输出，不退回；`off`：只用 0/1 回答。 |
 | `ANTISPAM_PROMPT_FILE` | 空 | 替换内置基础提示词的 UTF-8 文件（输出格式说明会自动追加）。这是容器内路径，使用时需要在 compose 中把文件挂载进 app 容器。 |

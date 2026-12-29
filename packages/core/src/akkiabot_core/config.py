@@ -152,9 +152,31 @@ class LlmSettings(_Group):
         return value
 
 
+class DecisionsApiSettings(_Group):
+    """Decisions API endpoint used when ``ANTISPAM_BACKEND=decisions``."""
+
+    url: AnyHttpUrl | None = None
+    """Full URL of the ``decisions`` endpoint: Google Cloud
+    (``…/v1beta1/projects/<project>/locations/global/decisions``) or a gateway
+    that proxies the same request shape."""
+    api_key: SecretStr | None = None
+    """Sent as ``Authorization: Bearer``: the gateway token, or a Google Cloud
+    OAuth access token (short-lived, so direct use suits evaluations)."""
+    model: str = "gemini-decision-2"
+    spam_threshold: float = Field(default=0.5, gt=0, le=1)
+    """Minimum ``P(spam) = 1 - P(none)`` for a spam verdict."""
+    max_retries: int = Field(default=1, ge=0, le=3)
+    """Extra attempts after a 429 / 5xx, within ``ANTISPAM_TIMEOUT``."""
+    user_project: str | None = None
+    """Optional ``X-Goog-User-Project`` header (quota / billing project)."""
+
+
 class AntispamSettings(_Group):
     """Group message spam detection and ``/spam`` reports (LLM from ``LLM_*``)."""
 
+    backend: Literal["openai", "decisions"] = "openai"
+    """``openai``: OpenAI-compatible ``chat/completions`` (``LLM_*``);
+    ``decisions``: a Decisions API endpoint (``DECISIONS_*``)."""
     timeout: float = Field(default=45.0, gt=0)
     """Overall budget (seconds) of one classification; on timeout the message passes."""
     structured_output: Literal["auto", "json_schema", "off"] = "auto"
@@ -272,6 +294,7 @@ class Settings(BaseSettings):
     redis: RedisSettings = Field(default_factory=RedisSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
     antispam: AntispamSettings = Field(default_factory=AntispamSettings)
+    decisions: DecisionsApiSettings = Field(default_factory=DecisionsApiSettings)
     langfuse: LangfuseSettings = Field(default_factory=LangfuseSettings)
     whois: WhoisSettings = Field(default_factory=WhoisSettings)
     turnstile: TurnstileSettings = Field(default_factory=TurnstileSettings)
@@ -334,6 +357,7 @@ __all__ = [
     "AntispamSettings",
     "CorsSettings",
     "DatabaseSettings",
+    "DecisionsApiSettings",
     "LangfuseSettings",
     "LlmSettings",
     "ObservabilitySettings",
