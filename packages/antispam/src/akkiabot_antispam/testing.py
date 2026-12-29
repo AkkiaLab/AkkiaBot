@@ -61,12 +61,15 @@ def error(
     message: str = "test error",
     *,
     code: str | None = None,
+    param: str | None = None,
     headers: dict[str, str] | None = None,
 ) -> httpx2.Response:
-    """An OpenAI-style error response (``{"error": {"message", "type", "code"}}``)."""
+    """An OpenAI-style error response (``{"error": {"message", "type", "code", "param"}}``)."""
     body: dict[str, Any] = {"message": message, "type": "invalid_request_error"}
     if code is not None:
         body["code"] = code
+    if param is not None:
+        body["param"] = param
     return httpx2.Response(status, json={"error": body}, headers=headers)
 
 

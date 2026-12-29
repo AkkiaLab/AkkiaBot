@@ -24,7 +24,7 @@ from akkiabot_antispam.evaluate import (
     evaluate,
     load_dataset,
 )
-from akkiabot_antispam.testing import FakeLlm, completion
+from akkiabot_antispam.testing import MOCK_API_KEY, FakeLlm, completion
 
 FIXTURE = Path(__file__).parent / "fixtures" / "eval_set.jsonl"
 
@@ -207,6 +207,7 @@ ENV_KEYS = (
     "LLM_API_KEY",
     "LLM_MODEL",
     "LLM_BASE_URL",
+    "LLM_TEMPERATURE",
     "ANTISPAM_TIMEOUT",
     "ANTISPAM_STRUCTURED_OUTPUT",
     "ANTISPAM_PROMPT_FILE",
@@ -234,6 +235,7 @@ async def test_build_from_env_file(tmp_path: Path) -> None:
                 mock_key_line,
                 "LLM_MODEL='doubao-test'",
                 "LLM_BASE_URL=https://llm.example.test/v1",
+                "LLM_TEMPERATURE=none",
                 "ANTISPAM_STRUCTURED_OUTPUT=off",
                 "ANTISPAM_TIMEOUT=7",
                 f"ANTISPAM_PROMPT_FILE={prompt}",
@@ -245,10 +247,36 @@ async def test_build_from_env_file(tmp_path: Path) -> None:
     classifier = build_from_env(env)
     assert classifier.settings.model == "doubao-test"
     assert classifier.settings.timeout == 7
+    assert classifier.settings.temperature is None
     assert not classifier.structured
     assert classifier.prompt.base == "自定义提示词"
     assert classifier.prompt.version.startswith("custom-")
     await classifier.aclose()
+
+
+@pytest.mark.parametrize(("value", "expected"), [("0.5", 0.5), ("OMIT", None)])
+@pytest.mark.usefixtures("clean_env")
+async def test_build_from_env_temperature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, expected: float | None
+) -> None:
+    monkeypatch.setenv("LLM_API_KEY", MOCK_API_KEY)
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("LLM_TEMPERATURE", value)
+    classifier = build_from_env(tmp_path / "missing.env")
+    assert classifier.settings.temperature == expected
+    await classifier.aclose()
+
+
+@pytest.mark.parametrize("value", ["3", "hot"])
+@pytest.mark.usefixtures("clean_env")
+def test_build_from_env_rejects_bad_temperature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("LLM_API_KEY", MOCK_API_KEY)
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("LLM_TEMPERATURE", value)
+    with pytest.raises(SystemExit, match="LLM_TEMPERATURE"):
+        build_from_env(tmp_path / "missing.env")
 
 
 @pytest.mark.usefixtures("clean_env")

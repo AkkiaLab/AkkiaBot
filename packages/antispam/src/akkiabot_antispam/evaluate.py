@@ -175,6 +175,21 @@ def _setting(env: dict[str, str], key: str) -> str | None:
     return value or None
 
 
+def _temperature(value: str | None) -> float | None:
+    """``LLM_TEMPERATURE`` as the server reads it: unset = 0, ``none`` / ``omit`` = left out."""
+    if value is None:
+        return 0.0
+    if value.strip().lower() in ("none", "omit"):
+        return None
+    try:
+        temperature = float(value)
+    except ValueError:
+        raise SystemExit("LLM_TEMPERATURE 只能是 0–2 之间的数字，或 none / omit") from None
+    if not 0.0 <= temperature <= 2.0:
+        raise SystemExit("LLM_TEMPERATURE 只能是 0–2 之间的数字，或 none / omit")
+    return temperature
+
+
 def build_from_env(env_file: Path = Path(".env")) -> AntiSpamClassifier:
     """The classifier as the server would build it (same ``LLM_*`` / ``ANTISPAM_*`` keys)."""
     env = _load_env_file(env_file)
@@ -186,6 +201,7 @@ def build_from_env(env_file: Path = Path(".env")) -> AntiSpamClassifier:
     if mode not in ("auto", "json_schema", "off"):
         raise SystemExit("ANTISPAM_STRUCTURED_OUTPUT 只能是 auto / json_schema / off")
     structured: StructuredOutput = mode  # pyright: ignore[reportAssignmentType]
+    temperature = _temperature(_setting(env, "LLM_TEMPERATURE"))
     prompt = None
     if prompt_file := _setting(env, "ANTISPAM_PROMPT_FILE"):
         prompt = Prompt.custom(
@@ -193,7 +209,9 @@ def build_from_env(env_file: Path = Path(".env")) -> AntiSpamClassifier:
         )
     return AntiSpamClassifier(
         build_client(api_key=api_key, base_url=_setting(env, "LLM_BASE_URL"), timeout=timeout),
-        ClassifierSettings(model=model, timeout=timeout, structured_output=structured),
+        ClassifierSettings(
+            model=model, timeout=timeout, structured_output=structured, temperature=temperature
+        ),
         prompt=prompt,
     )
 
