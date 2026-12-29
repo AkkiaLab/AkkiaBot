@@ -211,6 +211,11 @@ def rule_group_payload(
                 "noDataState": rule["noDataState"],
                 "execErrState": rule["execErrState"],
                 "for": rule["for"],
+                **(
+                    {"keep_firing_for": rule["keep_firing_for"]}
+                    if "keep_firing_for" in rule
+                    else {}
+                ),
                 "labels": {**rule.get("labels", {}), RULE_LABEL: rule["uid"]},
                 "annotations": rule.get("annotations", {}),
                 "folderUID": FOLDER_UID,

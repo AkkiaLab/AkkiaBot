@@ -129,7 +129,10 @@ groups:
             datasourceUid: prometheus
             model:
               refId: A
-              expr: sum by (env) (increase(akkiabot_antispam_llm_errors_total[15m]))
+              expr: |-
+                (((sum by (env) (increase(akkiabot_antispam_llm_errors_total[2h])) >= bool 1.5) * (sum by (env) (increase(akkiabot_antispam_llm_errors_total[2h])) / clamp_min(sum by (env) (increase(akkiabot_antispam_llm_duration_seconds_count[2h])), 1) >= bool 0.5)) > 0)
+                or (((sum by (env) (increase(akkiabot_antispam_llm_errors_total[12h])) >= bool 1.5) * (sum by (env) (increase(akkiabot_antispam_llm_errors_total[12h])) / clamp_min(sum by (env) (increase(akkiabot_antispam_llm_duration_seconds_count[12h])), 1) >= bool 0.5)) > 0)
+                or (sum by (env) (increase(akkiabot_antispam_llm_errors_total[15m])) >= bool 2.5)
               instant: true
           - refId: B
             datasourceUid: __expr__
@@ -140,16 +143,16 @@ groups:
               refId: C
               type: threshold
               expression: B
-              conditions: [{ evaluator: { type: gt, params: [2.5] } }]
+              conditions: [{ evaluator: { type: gt, params: [0] } }]
         noDataState: OK
         execErrState: Error
         for: 5m
+        keep_firing_for: 1h
         labels: { severity: warning, service: akkiabot }
         annotations:
-          summary: 15 分钟内反垃圾 LLM 失败至少 3 次，且持续 5 分钟
+          summary: 反垃圾 LLM 持续高错误率或短时多次失败，持续 5 分钟
           description: >-
-            akkiabot_antispam_llm_errors_total 持续增长（timeout / api_error / parse_error）。
-            失败的分类按放行处理，垃圾消息可能漏判。检查 LLM 服务状态与 Langfuse 中的调用记录。
+            先查 Loki 的 status_code、error_code、request_id、error_summary，再核对 new-api 对应通道日志。分类失败按 fail-open 放行，可能漏判垃圾消息。禁止仅凭单次 resolved 判断恢复。详见 akkia-alert-response/references/symptoms/akkiabot-llm-errors.md
 
       - uid: akkiabot-captcha-widget-errors
         title: 验证页面人机验证组件持续报错
