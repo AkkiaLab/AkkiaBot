@@ -32,6 +32,8 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Final, cast
 
 import httpx2
@@ -152,15 +154,30 @@ def _error_code(body: Any) -> str | None:
     return None
 
 
-def _retry_after(response: httpx2.Response) -> float | None:
+def _retry_after(response: httpx2.Response, *, now: datetime | None = None) -> float | None:
+    """Seconds asked by ``Retry-After`` (delta-seconds or HTTP-date).
+
+    An unparsable value gives ``inf``: the endpoint did ask to wait, for an
+    unknown time, so the call is not retried rather than retried too early.
+    """
     value = response.headers.get("retry-after")
     if value is None:
         return None
+    value = value.strip()
     try:
         seconds = float(value)
     except ValueError:
-        return None  # HTTP-date form: fall back to the configured backoff
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return math.inf
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - (now or datetime.now(UTC))).total_seconds()
+        return max(seconds, 0.0)
+    if not math.isfinite(seconds) or seconds < 0:
+        return math.inf
+    return seconds
 
 
 def _api_error(response: httpx2.Response) -> DecisionsApiError:
@@ -241,12 +258,19 @@ def _probability(value: Any) -> float:
     return number
 
 
-def choice_probabilities(body: dict[str, Any]) -> dict[str, float]:
-    """Probabilities of the spam ``choice`` question, keyed by category.
+_PROBABILITY_SUM_TOLERANCE: Final = 0.02
 
-    Uses ``probabilities`` when present; otherwise the top ``choice`` gets its
-    ``confidence`` and the rest is spread over the other options. Raises
-    :class:`AnswerParseError` for a blocked input or an unusable answer.
+
+def choice_probabilities(body: dict[str, Any]) -> dict[str, float]:
+    """Validated probabilities of the spam ``choice`` question, keyed by category.
+
+    The answer must carry ``probabilities`` for every option, each in
+    ``[0, 1]`` and summing to 1 (within :data:`_PROBABILITY_SUM_TOLERANCE`).
+    Anything less (a partial table, only the top ``choice``) cannot give a
+    reliable ``P(spam)`` or category, so it raises :class:`AnswerParseError`
+    and the message passes, instead of guessing probabilities that could
+    lead to a deletion and a mute. Options outside the question are ignored.
+    A blocked input raises :class:`_BlockedInputError`.
     """
     feedback = body.get("prompt_feedback")
     if isinstance(feedback, dict):
@@ -261,30 +285,22 @@ def choice_probabilities(body: dict[str, Any]) -> dict[str, float]:
     )
     if not isinstance(answer, dict):
         raise AnswerParseError("missing answer")
-    answer = cast("dict[str, Any]", answer)
-    raw = answer.get("probabilities")
-    if isinstance(raw, dict) and raw:
-        probabilities = {
-            key: _probability(value)
-            for key, value in cast("dict[str, Any]", raw).items()
-            if key in DECISION_CRITERIA
-        }
-        if sum(probabilities.values()) <= 0.0:
-            raise AnswerParseError("no probability for a known option")
-        return probabilities
-    choice, confidence = answer.get("choice"), answer.get("confidence")
-    if not isinstance(choice, str) or choice not in DECISION_CRITERIA:
-        raise AnswerParseError("unknown choice")
-    top = _probability(confidence) if confidence is not None else 1.0
-    others = [key for key in DECISION_CRITERIA if key != choice]
-    rest = (1.0 - top) / len(others)
-    return {choice: top, **dict.fromkeys(others, rest)}
+    raw = cast("dict[str, Any]", answer).get("probabilities")
+    if not isinstance(raw, dict):
+        raise AnswerParseError("missing probabilities")
+    raw = cast("dict[str, Any]", raw)
+    if any(key not in raw for key in DECISION_CRITERIA):
+        raise AnswerParseError("probabilities do not cover every option")
+    probabilities = {key: _probability(raw[key]) for key in DECISION_CRITERIA}
+    if abs(sum(probabilities.values()) - 1.0) > _PROBABILITY_SUM_TOLERANCE:
+        raise AnswerParseError("probabilities do not sum to 1")
+    return probabilities
 
 
 def verdict_from_probabilities(
     probabilities: dict[str, float], *, threshold: float
 ) -> tuple[bool, SpamCategory, float, float]:
-    """``(is_spam, category, confidence, p_spam)`` from the option probabilities."""
+    """``(is_spam, category, confidence, p_spam)`` from validated option probabilities."""
     total = sum(probabilities.values())
     normalized = {key: value / total for key, value in probabilities.items()}
     p_none = normalized.get("none", 0.0)
@@ -381,7 +397,6 @@ class DecisionsClassifier:
             prompt_version=self.prompt.version,
             metadata={"mode": "decision", "attempt": attempt},
         )
-        answer: Any = None
         try:
             response = await self._client.post(
                 self.settings.url, content=json.dumps(payload), headers=self._headers()
@@ -395,9 +410,6 @@ class DecisionsClassifier:
             if not isinstance(body, dict):
                 raise AnswerParseError("response is not an object")
             body = cast("dict[str, Any]", body)
-            answers = body.get("answers")
-            if isinstance(answers, dict):
-                answer = cast("dict[str, Any]", answers).get(DECISION_QUESTION_ID)
             probabilities = choice_probabilities(body)
             is_spam, category, confidence, p_spam = verdict_from_probabilities(
                 probabilities, threshold=self.settings.spam_threshold
@@ -410,7 +422,8 @@ class DecisionsClassifier:
             generation.end(error=f"blocked: {reason}")
             raise
         except BaseException as exc:  # timeouts arrive as CancelledError
-            generation.end(output=answer, error=type(exc).__name__)
+            # never the raw answer: unvalidated fields may echo the request or a key
+            generation.end(error=type(exc).__name__)
             raise
         verdict = SpamVerdict(
             is_spam=is_spam,
@@ -421,7 +434,7 @@ class DecisionsClassifier:
             model=self.settings.model,
         )
         generation.end(
-            output=answer,
+            output={"probabilities": probabilities},  # validated known options only
             usage=decisions_usage(body),
             metadata={
                 "verdict": verdict.model_dump(mode="json"),

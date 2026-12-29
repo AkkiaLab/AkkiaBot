@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import httpx2
@@ -19,7 +21,11 @@ from akkiabot_antispam import (
     build_decisions_client,
 )
 from akkiabot_antispam.classifier import GENERATION_NAME, REDACTED
-from akkiabot_antispam.decisions import choice_probabilities, verdict_from_probabilities
+from akkiabot_antispam.decisions import (
+    _retry_after,  # pyright: ignore[reportPrivateUsage]
+    choice_probabilities,
+    verdict_from_probabilities,
+)
 from akkiabot_antispam.prompts import DECISION_CRITERIA, DECISION_QUESTION_ID, DEFAULT_BASE_PROMPT
 from akkiabot_antispam.testing import (
     DECISIONS_URL,
@@ -141,27 +147,48 @@ async def test_threshold(fake: FakeDecisions, threshold: float, is_spam: bool) -
         assert verdict.confidence == pytest.approx(0.6)
 
 
-def test_probabilities_are_normalized_and_unknown_options_ignored() -> None:
+def test_unknown_options_are_ignored() -> None:
     body = {
         "answers": {
-            DECISION_QUESTION_ID: {"probabilities": {"ad": 0.4, "none": 0.4, "spam_bot": 0.2}},
+            DECISION_QUESTION_ID: {"probabilities": {**SPAM, "spam_bot": 0.3}},
         }
     }
     probabilities = choice_probabilities(body)
-    assert probabilities == {"ad": 0.4, "none": 0.4}
-    assert verdict_from_probabilities(probabilities, threshold=0.5) == (True, "ad", 0.5, 0.5)
+    assert probabilities == SPAM
+    is_spam, category, confidence, p_spam = verdict_from_probabilities(probabilities, threshold=0.5)
+    assert (is_spam, category) == (True, "ad")
+    assert confidence == pytest.approx(0.95)
+    assert p_spam == pytest.approx(0.95)
 
 
-async def test_choice_without_probabilities_uses_confidence(fake: FakeDecisions) -> None:
-    fake.queue(decision(choice="gambling", confidence=0.8))
+@pytest.mark.parametrize(
+    "probabilities",
+    [
+        {"ad": 0.01},  # partial table: normalizing it would invent a confident "ad"
+        {"ad": 0.6, "gambling": 0.1, "fraud": 0.1, "other": 0.1},  # no "none"
+        {"ad": 0.01, "gambling": 0.01, "fraud": 0.01, "other": 0.01, "none": 0.4},  # sum 0.44
+        {"ad": 0.5, "gambling": 0.5, "fraud": 0.5, "other": 0.0, "none": 0.0},  # sum 1.5
+    ],
+)
+async def test_incomplete_probabilities_fail_open(
+    fake: FakeDecisions, probabilities: dict[str, float]
+) -> None:
+    fake.queue(decision(probabilities))
     verdict = await make(fake).classify("x")
-    assert verdict.is_spam
-    assert verdict.category == "gambling"
-    assert verdict.confidence == pytest.approx(0.95)  # 0.8 + the other spam options' 0.15
-    fake.queue(decision(choice="none", confidence=0.7))
-    verdict = await make(fake).classify("x")
+    assert verdict.failed
     assert not verdict.is_spam
-    assert verdict.confidence == pytest.approx(0.7)
+    assert verdict.error == "parse_error"
+
+
+@pytest.mark.parametrize(("choice", "confidence"), [("none", 0.4), ("ad", 0.99), ("none", 0.99)])
+async def test_choice_without_probabilities_fails_open(
+    fake: FakeDecisions, choice: str, confidence: float
+) -> None:
+    # without the probability table P(spam) and the category cannot be known
+    fake.queue(decision(choice=choice, confidence=confidence))
+    verdict = await make(fake).classify("x")
+    assert verdict.failed
+    assert verdict.error == "parse_error"
 
 
 @pytest.mark.parametrize(
@@ -284,8 +311,19 @@ async def test_no_retry_when_disabled(fake: FakeDecisions) -> None:
     assert len(fake.requests) == 1
 
 
-async def test_long_retry_after_is_not_waited(fake: FakeDecisions) -> None:
-    fake.default = google_error(429, "RESOURCE_EXHAUSTED", headers={"retry-after": "60"})
+@pytest.mark.parametrize(
+    "retry_after",
+    [
+        "60",
+        format_datetime(datetime.now(UTC) + timedelta(hours=1), usegmt=True),
+        "soon",
+        "-1",
+    ],
+)
+async def test_long_or_unknown_retry_after_is_not_waited(
+    fake: FakeDecisions, retry_after: str
+) -> None:
+    fake.default = google_error(429, "RESOURCE_EXHAUSTED", headers={"retry-after": retry_after})
     sleeps = Sleeps()
     verdict = await make(fake, sleeps=sleeps, max_retries=3).classify("x")
     assert verdict.error == "api_error"
@@ -298,6 +336,16 @@ async def test_short_retry_after_is_honoured(fake: FakeDecisions) -> None:
     sleeps = Sleeps()
     await make(fake, sleeps=sleeps).classify("x")
     assert sleeps.delays == [3.0]
+
+
+def test_retry_after_http_date() -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    in_three = format_datetime(now + timedelta(seconds=3), usegmt=True)
+    past = format_datetime(now - timedelta(minutes=1), usegmt=True)
+    response = httpx2.Response(429, headers={"retry-after": in_three})
+    assert _retry_after(response, now=now) == pytest.approx(3.0)
+    assert _retry_after(httpx2.Response(429, headers={"retry-after": past}), now=now) == 0.0
+    assert _retry_after(httpx2.Response(429), now=now) is None
 
 
 async def test_timeout_budget_covers_retries(fake: FakeDecisions) -> None:
@@ -365,6 +413,23 @@ async def test_errors_never_log_upstream_text_or_key(
     assert MOCK_API_KEY not in repr(tracer.generations[0]["end"])
 
 
+async def test_langfuse_never_gets_unvalidated_answer_fields(fake: FakeDecisions) -> None:
+    echoed = {"echo": MOCK_API_KEY, "request": "用户发的原文"}
+    invalid = {"answers": {DECISION_QUESTION_ID: {"choice": "ad", **echoed}}, **echoed}
+    valid = {"answers": {DECISION_QUESTION_ID: {"probabilities": SPAM, **echoed}}, **echoed}
+    fake.queue(httpx2.Response(200, json=invalid), httpx2.Response(200, json=valid))
+    tracer = RecordingTracer()
+    classifier = make(fake, tracer=tracer)
+    assert (await classifier.classify("x")).error == "parse_error"
+    assert (await classifier.classify("x")).is_spam
+    failed, succeeded = (g["end"] for g in tracer.generations)
+    assert failed == {"error": "AnswerParseError"}
+    assert succeeded["output"] == {"probabilities": SPAM}
+    for end in (failed, succeeded):
+        for value in echoed.values():
+            assert value not in repr(end)
+
+
 async def test_unexpected_error_fails_open(fake: FakeDecisions) -> None:
     fake.queue(RuntimeError("bug"))
     verdict = await make(fake).classify("x")
@@ -384,7 +449,7 @@ async def test_langfuse_generation_without_output_tokens(fake: FakeDecisions) ->
     assert start["metadata"] == {"mode": "decision", "attempt": 0}
     assert start["input"]["input"] == "看我主页"
     assert DECISION_QUESTION_ID in start["input"]["questions"]
-    assert end["output"]["probabilities"] == SPAM
+    assert end["output"] == {"probabilities": SPAM}
     assert end["usage"] == Usage(input_tokens=520, output_tokens=0, total_tokens=520)
     assert end["usage"].as_dict() == {"input": 520, "output": 0, "total": 520}
     assert end["metadata"]["p_spam"] == pytest.approx(0.95)

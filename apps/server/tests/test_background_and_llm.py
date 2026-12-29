@@ -12,6 +12,7 @@ import pytest
 from akkiabot_antispam import AntiSpamClassifier, DecisionsClassifier, LangfuseTracer, NullTracer
 from akkiabot_antispam.testing import (
     DECISIONS_URL,
+    MOCK_API_KEY,
     FakeDecisions,
     FakeLlm,
     RecordingTracer,
@@ -166,7 +167,7 @@ def test_langfuse_tracer_only_with_both_keys(
 async def test_default_backend_is_openai(make_settings: MakeSettings) -> None:
     components = build_llm(
         make_settings(
-            llm={"model": "m", "api_key": "fake-api-key-for-tests"},
+            llm={"model": "m", "api_key": MOCK_API_KEY},
             decisions={"url": DECISIONS_URL},
         )
     )
@@ -176,7 +177,7 @@ async def test_default_backend_is_openai(make_settings: MakeSettings) -> None:
 
 async def test_decisions_backend_disabled_without_url(make_settings: MakeSettings) -> None:
     settings = make_settings(
-        llm={"model": "m", "api_key": "fake-api-key-for-tests"}, antispam={"backend": "decisions"}
+        llm={"model": "m", "api_key": MOCK_API_KEY}, antispam={"backend": "decisions"}
     )
     assert build_llm(settings).classifier is None
 
@@ -189,8 +190,7 @@ async def test_decisions_backend(make_settings: MakeSettings) -> None:
         antispam={"backend": "decisions", "timeout": 4},
         decisions={
             "url": DECISIONS_URL,
-            # mock: 人工构造的不可用测试值，不是凭据。
-            "api_key": "fake-api-key-for-tests",
+            "api_key": MOCK_API_KEY,
             "spam_threshold": 0.6,
             "max_retries": 0,
         },
@@ -205,7 +205,7 @@ async def test_decisions_backend(make_settings: MakeSettings) -> None:
     verdict = await classifier.classify("看我主页")
     assert verdict.is_spam
     assert verdict.category == "ad"
-    assert fake.headers[-1]["authorization"] == "Bearer fake-api-key-for-tests"
+    assert fake.headers[-1]["authorization"] == f"Bearer {MOCK_API_KEY}"
     assert tracer.generations[0]["start"]["metadata"]["mode"] == "decision"
     await components.aclose()
     assert tracer.closed
