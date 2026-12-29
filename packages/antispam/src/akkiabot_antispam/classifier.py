@@ -4,9 +4,10 @@ Answer modes (``structured_output``):
 
 * ``auto`` (default): ask for JSON via ``response_format=json_schema``. If the
   endpoint rejects that parameter (HTTP 400/422), switch this classifier to the
-  plain ``0``/``1`` prompt for good and retry the same message once. A 400/422
-  that names another request parameter (such as ``temperature``) is not such a
-  rejection: it fails open and structured output stays on.
+  plain ``0``/``1`` prompt for good and retry the same message once. Only an
+  error that points at ``response_format`` counts as such a rejection; any
+  other 400/422 (``temperature``, context length, a bare gateway error…) fails
+  open and structured output stays on.
 * ``json_schema``: structured output only, no fallback.
 * ``off``: always the plain ``0``/``1`` prompt.
 
@@ -117,24 +118,18 @@ class _StructuredUnsupportedError(Exception):
     """The endpoint rejected ``response_format``."""
 
 
-# Request parameters besides ``response_format`` that a 400/422 may be about.
-_OTHER_PARAMS = ("temperature",)
-
-
 def _rejects_response_format(exc: openai.APIStatusError) -> bool:
     """Whether a 400/422 is the endpoint refusing ``response_format``.
 
-    The upstream ``error.param`` decides when present. Without it the error
-    text is searched (in memory only, never logged): an error naming another
-    parameter we send is not about structured output; anything else is still
-    treated as a rejection, as gateways often answer with a bare 400.
+    Needs positive evidence, since the fallback lasts for the process: the
+    upstream ``error.param`` decides when present; without it the error text
+    (searched in memory only, never logged) must name ``response_format`` or
+    ``json_schema``. Anything else is an ordinary API error.
     """
     if exc.param:
         return exc.param.split(".", 1)[0].lower() == "response_format"
     text = exc.message.lower()
-    if "response_format" in text or "json_schema" in text:
-        return True
-    return not any(param in text for param in _OTHER_PARAMS)
+    return "response_format" in text or "json_schema" in text
 
 
 def parse_text_answer(content: str) -> bool:

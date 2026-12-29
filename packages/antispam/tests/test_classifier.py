@@ -230,6 +230,10 @@ async def test_auto_falls_back_to_digits_and_remembers(llm: FakeLlm) -> None:
         error(400, "Unsupported value.", code="unsupported_value", param="temperature"),
         # No ``param``: the message names another parameter we send.
         error(400, "'temperature' does not support 0 with this model.", code="unsupported_value"),
+        # Unrelated errors and bare gateway errors carry no evidence either.
+        error(400, "Maximum context length exceeded", code="context_length_exceeded"),
+        error(422, "Maximum context length exceeded", code="context_length_exceeded"),
+        error(400, "invalid request"),
     ],
 )
 async def test_auto_keeps_structured_on_unrelated_bad_request(
@@ -254,7 +258,7 @@ async def test_auto_keeps_structured_on_unrelated_bad_request(
         error(400, "Invalid parameter.", param="response_format"),
         error(400, "Invalid schema.", param="response_format.json_schema"),
         error(400, "json_schema is not supported with temperature 0"),
-        error(400, "invalid request"),  # bare gateway error: still treated as a rejection
+        error(422, "response_format is not supported", code="unsupported_parameter"),
     ],
 )
 async def test_auto_falls_back_on_response_format_rejection(
