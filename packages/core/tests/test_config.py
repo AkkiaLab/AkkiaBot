@@ -50,6 +50,19 @@ def test_loads_groups_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not s.langfuse.enabled
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, 0.0), ("", 0.0), ("0.7", 0.7), ("none", None), ("None", None), (" omit ", None)],
+)
+@pytest.mark.usefixtures("required_env")
+def test_llm_temperature(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: float | None
+) -> None:
+    if value is not None:
+        monkeypatch.setenv("LLM_TEMPERATURE", value)
+    assert load_settings().llm.temperature == expected
+
+
 @pytest.mark.usefixtures("required_env")
 def test_antispam_and_langfuse_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTISPAM_EXEMPT_MESSAGE_COUNT", "10")
@@ -118,6 +131,8 @@ def test_blank_optional_value_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
         ("WEBAPP_URL", "not a url"),
         ("ANTISPAM_STRUCTURED_OUTPUT", "maybe"),
         ("ANTISPAM_TIMEOUT", "0"),
+        ("LLM_TEMPERATURE", "2.5"),
+        ("LLM_TEMPERATURE", "default"),
         ("LANGFUSE_HOST", "not a url"),
     ],
 )

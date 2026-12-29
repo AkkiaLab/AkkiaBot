@@ -78,8 +78,21 @@ async def test_llm_enabled(make_settings: MakeSettings) -> None:
     assert classifier is not None
     assert classifier.settings.model == "m"
     assert classifier.settings.timeout == 3
+    assert classifier.settings.temperature == 0.0
     assert not classifier.structured
     assert isinstance(components.tracer, NullTracer)
+    await components.aclose()
+
+
+async def test_llm_temperature_can_be_left_out(make_settings: MakeSettings) -> None:
+    fake = FakeLlm()
+    components = build_llm(
+        make_settings(llm={"model": "m", "temperature": "none"}), client=fake.client()
+    )
+    assert components.classifier is not None
+    assert components.classifier.settings.temperature is None
+    await components.classifier.classify("hello")
+    assert "temperature" not in fake.last()
     await components.aclose()
 
 

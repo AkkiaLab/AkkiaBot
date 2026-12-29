@@ -132,10 +132,24 @@ class RedisSettings(_Group):
     """Redis URL. When empty an in-process cache is used instead."""
 
 
+_OMIT_WORDS = frozenset({"none", "omit"})
+
+
 class LlmSettings(_Group):
     base_url: AnyHttpUrl | None = None
     api_key: SecretStr | None = None
     model: str | None = None
+    temperature: float | None = Field(default=0.0, ge=0.0, le=2.0)
+    """Sampling temperature sent with every request. ``none`` / ``omit`` leave
+    the parameter out (models that only accept their default value); an empty
+    value keeps the default ``0``."""
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def _omit_temperature(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().lower() in _OMIT_WORDS:
+            return None
+        return value
 
 
 class AntispamSettings(_Group):

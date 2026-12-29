@@ -84,6 +84,7 @@ def build_llm(
             model=llm.model,
             timeout=antispam.timeout,
             structured_output=antispam.structured_output,
+            temperature=llm.temperature,
         ),
         prompt=prompt,
         tracer=tracer,
@@ -94,6 +95,7 @@ def build_llm(
             "model": llm.model,
             "prompt_version": prompt.version,
             "structured_output": antispam.structured_output,
+            "temperature": llm.temperature,
             "langfuse": not isinstance(tracer, NullTracer),
         },
     )
