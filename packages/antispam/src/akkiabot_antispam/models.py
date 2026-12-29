@@ -22,6 +22,8 @@ class VerdictSource(StrEnum):
     """JSON structured output (``response_format=json_schema``)."""
     TEXT = "text"
     """Plain ``0`` / ``1`` answer (model without structured output support)."""
+    DECISION = "decision"
+    """Option probabilities of a Decisions API ``choice`` question."""
     FAIL_OPEN = "fail_open"
     """Timeout, API error or unparsable answer: treated as *not spam*."""
 

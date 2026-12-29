@@ -180,7 +180,10 @@ class SpamVerdict(BaseModel):
     category: Literal["ad", "gambling", "fraud", "other", "none"]
     confidence: float
 
-class AntiSpamClassifier:
+class AntiSpamClassifier:      # OpenAI 兼容 chat/completions（ANTISPAM_BACKEND=openai，默认）
+    async def classify(self, text: str, *, context: SpamContext | None = None) -> SpamVerdict: ...
+
+class DecisionsClassifier:     # Decisions API 的 choice 问题（ANTISPAM_BACKEND=decisions）
     async def classify(self, text: str, *, context: SpamContext | None = None) -> SpamVerdict: ...
 
 # packages/whois

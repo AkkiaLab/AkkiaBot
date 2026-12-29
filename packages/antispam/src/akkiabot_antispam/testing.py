@@ -1,4 +1,4 @@
-"""Test helpers: an in-memory OpenAI-compatible endpoint (used by test suites only).
+"""Test helpers: in-memory OpenAI-compatible and Decisions API endpoints (test suites only).
 
 The openai SDK talks through ``httpx2``, so ``respx`` (which patches ``httpx``)
 cannot intercept it; :class:`FakeLlm` plugs an ``httpx2.MockTransport`` into
@@ -16,6 +16,7 @@ import httpx2
 from openai import AsyncOpenAI
 
 from akkiabot_antispam.classifier import build_client
+from akkiabot_antispam.prompts import DECISION_QUESTION_ID
 
 BASE_URL = "https://llm.example.test/v1"
 # mock: 人工构造的不可用测试值，不是凭据。
@@ -135,3 +136,83 @@ class _RecordedGeneration:
 
     def end(self, **kwargs: Any) -> None:
         self._record["end"] = kwargs
+
+
+DECISIONS_URL = "https://decisions.example.test/v1beta1/projects/test/locations/global/decisions"
+
+
+def decision(
+    probabilities: dict[str, float] | None = None,
+    *,
+    choice: str | None = None,
+    confidence: float | None = None,
+    usage: bool = True,
+) -> httpx2.Response:
+    """A Decisions API answer to the spam ``choice`` question.
+
+    Without arguments the answer is "not spam" with ``P(none) = 0.9``.
+    """
+    if probabilities is None and choice is None:
+        probabilities = {"ad": 0.04, "gambling": 0.02, "fraud": 0.02, "other": 0.02, "none": 0.9}
+    answer: dict[str, Any] = {"type": "choice"}
+    if probabilities is not None:
+        answer["probabilities"] = probabilities
+        answer["choice"] = max(probabilities, key=lambda key: probabilities[key])
+        answer["confidence"] = max(probabilities.values())
+    if choice is not None:
+        answer["choice"] = choice
+    if confidence is not None:
+        answer["confidence"] = confidence
+    body: dict[str, Any] = {"answers": {DECISION_QUESTION_ID: answer}}
+    if usage:
+        body["usage"] = {
+            "input_tokens_by_modality": [{"modality": "TEXT", "tokens": 520}],
+            "total_input_tokens": 520,
+            "total_output_tokens": 0,
+            "total_tokens": 520,
+        }
+    return httpx2.Response(200, json=body)
+
+
+def google_error(
+    status: int, code: str, message: str = "test error", *, headers: dict[str, str] | None = None
+) -> httpx2.Response:
+    """A Google API style error (``{"error": {"code", "message", "status"}}``)."""
+    return httpx2.Response(
+        status,
+        json={"error": {"code": status, "message": message, "status": code}},
+        headers=headers,
+    )
+
+
+class FakeDecisions:
+    """In-memory Decisions endpoint: queued replies in order, then ``default``.
+
+    ``requests`` holds the decoded JSON bodies, ``headers`` the request headers.
+    """
+
+    def __init__(self, default: Reply | None = None) -> None:
+        self.replies: deque[Reply] = deque()
+        self.default: Reply = default if default is not None else decision()
+        self.requests: list[dict[str, Any]] = []
+        self.headers: list[httpx2.Headers] = []
+
+    def queue(self, *replies: Reply) -> None:
+        self.replies.extend(replies)
+
+    def transport(self) -> httpx2.MockTransport:
+        return httpx2.MockTransport(self._handle)
+
+    def last(self) -> dict[str, Any]:
+        return self.requests[-1]
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        self.requests.append(body)
+        self.headers.append(request.headers)
+        reply = self.replies.popleft() if self.replies else self.default
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, httpx2.Response):
+            return reply
+        return reply(body)

@@ -9,8 +9,15 @@ from typing import Any
 
 import pytest
 
-from akkiabot_antispam import LangfuseTracer, NullTracer
-from akkiabot_antispam.testing import FakeLlm, RecordingTracer
+from akkiabot_antispam import AntiSpamClassifier, DecisionsClassifier, LangfuseTracer, NullTracer
+from akkiabot_antispam.testing import (
+    DECISIONS_URL,
+    MOCK_API_KEY,
+    FakeDecisions,
+    FakeLlm,
+    RecordingTracer,
+    decision,
+)
 from akkiabot_server.services.background import BackgroundTasks
 from akkiabot_server.services.llm import build_llm, build_tracer
 
@@ -75,7 +82,7 @@ async def test_llm_enabled(make_settings: MakeSettings) -> None:
     )
     components = build_llm(settings)
     classifier = components.classifier
-    assert classifier is not None
+    assert isinstance(classifier, AntiSpamClassifier)
     assert classifier.settings.model == "m"
     assert classifier.settings.timeout == 3
     assert classifier.settings.temperature == 0.0
@@ -89,7 +96,7 @@ async def test_llm_temperature_can_be_left_out(make_settings: MakeSettings) -> N
     components = build_llm(
         make_settings(llm={"model": "m", "temperature": "none"}), client=fake.client()
     )
-    assert components.classifier is not None
+    assert isinstance(components.classifier, AntiSpamClassifier)
     assert components.classifier.settings.temperature is None
     await components.classifier.classify("hello")
     assert "temperature" not in fake.last()
@@ -155,3 +162,50 @@ def test_langfuse_tracer_only_with_both_keys(
             "release": "1.0",
         }
     ]
+
+
+async def test_default_backend_is_openai(make_settings: MakeSettings) -> None:
+    components = build_llm(
+        make_settings(
+            llm={"model": "m", "api_key": MOCK_API_KEY},
+            decisions={"url": DECISIONS_URL},
+        )
+    )
+    assert isinstance(components.classifier, AntiSpamClassifier)
+    await components.aclose()
+
+
+async def test_decisions_backend_disabled_without_url(make_settings: MakeSettings) -> None:
+    settings = make_settings(
+        llm={"model": "m", "api_key": MOCK_API_KEY}, antispam={"backend": "decisions"}
+    )
+    assert build_llm(settings).classifier is None
+
+
+async def test_decisions_backend(make_settings: MakeSettings) -> None:
+    fake = FakeDecisions()
+    fake.queue(decision({"ad": 0.7, "gambling": 0.0, "fraud": 0.0, "other": 0.0, "none": 0.3}))
+    tracer = RecordingTracer()
+    settings = make_settings(
+        antispam={"backend": "decisions", "timeout": 4},
+        decisions={
+            "url": DECISIONS_URL,
+            "api_key": MOCK_API_KEY,
+            "spam_threshold": 0.6,
+            "max_retries": 0,
+        },
+    )
+    components = build_llm(settings, tracer=tracer, decisions_transport=fake.transport())
+    classifier = components.classifier
+    assert isinstance(classifier, DecisionsClassifier)
+    assert classifier.settings.url == DECISIONS_URL
+    assert classifier.settings.timeout == 4
+    assert classifier.settings.spam_threshold == 0.6
+    assert classifier.settings.max_retries == 0
+    verdict = await classifier.classify("看我主页")
+    assert verdict.is_spam
+    assert verdict.category == "ad"
+    assert fake.headers[-1]["authorization"] == f"Bearer {MOCK_API_KEY}"
+    assert tracer.generations[0]["start"]["metadata"]["mode"] == "decision"
+    await components.aclose()
+    assert tracer.closed
