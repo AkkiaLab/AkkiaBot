@@ -3,6 +3,12 @@
 from importlib.metadata import version
 
 from akkiabot_antispam.classifier import AntiSpamClassifier, ClassifierSettings, build_client
+from akkiabot_antispam.decisions import (
+    DEFAULT_DECISIONS_MODEL,
+    DecisionsClassifier,
+    DecisionsSettings,
+    build_decisions_client,
+)
 from akkiabot_antispam.models import (
     FAIL_OPEN_ERRORS,
     CustomEmojiContext,
@@ -19,11 +25,14 @@ from akkiabot_antispam.tracing import LangfuseTracer, NullTracer, Tracer
 __version__ = version("akkiabot-antispam")
 
 __all__ = [
+    "DEFAULT_DECISIONS_MODEL",
     "DEFAULT_PROMPT_VERSION",
     "FAIL_OPEN_ERRORS",
     "AntiSpamClassifier",
     "ClassifierSettings",
     "CustomEmojiContext",
+    "DecisionsClassifier",
+    "DecisionsSettings",
     "FailOpenError",
     "LangfuseTracer",
     "NullTracer",
@@ -36,4 +45,5 @@ __all__ = [
     "VerdictSource",
     "__version__",
     "build_client",
+    "build_decisions_client",
 ]
