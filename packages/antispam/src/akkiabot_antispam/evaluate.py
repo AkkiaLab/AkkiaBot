@@ -1,31 +1,40 @@
 """Offline evaluation of the classifier against a labelled data set.
 
 Run it by hand (it calls the real LLM) to get a baseline before and after
-changing the prompt or the model::
+changing the prompt, the model or the backend::
 
     just antispam-eval                       # LLM_* / ANTISPAM_* from the environment or .env
     uv run akkiabot-antispam-eval --dataset my.jsonl --concurrency 4
+    uv run akkiabot-antispam-eval --backend decisions   # DECISIONS_* (Decisions API endpoint)
+
+The backend defaults to ``ANTISPAM_BACKEND`` (``openai`` when unset), like the
+server.
 
 Each line of the data set is a JSON object ``{"id", "label" (1 spam / 0 not),
 "text"}``, optionally with a ``"context"`` (:class:`SpamContext`, e.g. the custom
 emoji facts the server adds). Fail-open verdicts (timeouts, API errors) are counted as wrong for both
 classes (never as a correct "not spam"), kept out of TP/TN/FP/FN and reported
-separately, so a broken endpoint cannot look like a good prompt.
+separately, so a broken endpoint cannot look like a good prompt. The report
+also gives the fail-open rate and the p50 / p90 latency of single calls.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
+
+if TYPE_CHECKING:
+    import httpx2
 
 from akkiabot_antispam.classifier import (
     AntiSpamClassifier,
@@ -33,10 +42,19 @@ from akkiabot_antispam.classifier import (
     StructuredOutput,
     build_client,
 )
+from akkiabot_antispam.decisions import (
+    DEFAULT_DECISIONS_MODEL,
+    DecisionsClassifier,
+    DecisionsSettings,
+    build_decisions_client,
+)
 from akkiabot_antispam.models import SpamContext, SpamVerdict
 from akkiabot_antispam.prompts import Prompt
 
 DEFAULT_DATASET = Path("packages/antispam/tests/fixtures/eval_set.jsonl")
+
+type Backend = Literal["openai", "decisions"]
+BACKENDS: tuple[Backend, ...] = ("openai", "decisions")
 
 
 class Sample(BaseModel):
@@ -81,6 +99,8 @@ class EvalReport:
     fail_open_spam: int = 0
     """Fail-open verdicts on spam samples (missed spam, counted in recall)."""
     seconds: float = 0.0
+    latencies: list[float] = field(default_factory=list)
+    """Seconds of each :meth:`Classifier.classify` call."""
     mistakes: list[tuple[Sample, SpamVerdict]] = field(default_factory=list)
 
     @property
@@ -100,6 +120,18 @@ class EvalReport:
     def recall(self) -> float:
         actual = self.true_positive + self.false_negative + self.fail_open_spam
         return self.true_positive / actual if actual else 0.0
+
+    @property
+    def fail_open_rate(self) -> float:
+        return self.fail_open / self.total if self.total else 0.0
+
+    def latency(self, quantile: float) -> float:
+        """Nearest-rank quantile of the call latencies (``0`` without calls)."""
+        if not self.latencies:
+            return 0.0
+        ordered = sorted(self.latencies)
+        rank = max(math.ceil(quantile * len(ordered)), 1)
+        return ordered[rank - 1]
 
     def add(self, sample: Sample, verdict: SpamVerdict) -> None:
         """Fail-open verdicts are never correct and stay out of the confusion matrix."""
@@ -127,7 +159,9 @@ class EvalReport:
             f"精确率: {self.precision:.1%}  召回率: {self.recall:.1%}",
             f"TP={self.true_positive} TN={self.true_negative} "
             f"FP={self.false_positive} FN={self.false_negative} fail_open={self.fail_open}",
-            f"耗时: {self.seconds:.1f}s",
+            f"fail-open 率: {self.fail_open_rate:.1%}",
+            f"耗时: {self.seconds:.1f}s  单次 p50: {self.latency(0.5):.2f}s  "
+            f"p90: {self.latency(0.9):.2f}s",
         ]
         if self.mistakes:
             lines.append("判错的样本:")
@@ -143,15 +177,18 @@ async def evaluate(
     semaphore = asyncio.Semaphore(concurrency)
     samples = list(samples)
 
-    async def run(sample: Sample) -> SpamVerdict:
+    async def run(sample: Sample) -> tuple[SpamVerdict, float]:
         async with semaphore:
-            return await classifier.classify(sample.text, context=sample.context)
+            begin = time.perf_counter()
+            verdict = await classifier.classify(sample.text, context=sample.context)
+            return verdict, time.perf_counter() - begin
 
     start = time.perf_counter()
-    verdicts = await asyncio.gather(*(run(s) for s in samples))
+    results = await asyncio.gather(*(run(s) for s in samples))
     report = EvalReport()
-    for sample, verdict in zip(samples, verdicts, strict=True):
+    for sample, (verdict, latency) in zip(samples, results, strict=True):
         report.add(sample, verdict)
+        report.latencies.append(latency)
     report.seconds = time.perf_counter() - start
     return report
 
@@ -190,6 +227,62 @@ def _temperature(value: str | None) -> float | None:
     return temperature
 
 
+def _prompt(env: dict[str, str]) -> Prompt | None:
+    if prompt_file := _setting(env, "ANTISPAM_PROMPT_FILE"):
+        return Prompt.custom(
+            Path(prompt_file).read_text(encoding="utf-8"), _setting(env, "ANTISPAM_PROMPT_VERSION")
+        )
+    return None
+
+
+def _number[T: (int, float)](
+    env: dict[str, str], key: str, kind: type[T], default: T, low: T, high: T
+) -> T:
+    value = _setting(env, key)
+    if value is None:
+        return default
+    try:
+        number = kind(value)
+    except ValueError:
+        raise SystemExit(f"{key} 只能是 {low}–{high} 之间的数字") from None
+    if not low <= number <= high:
+        raise SystemExit(f"{key} 只能是 {low}–{high} 之间的数字")
+    return number
+
+
+def backend_from_env(env_file: Path = Path(".env")) -> Backend:
+    """``ANTISPAM_BACKEND`` (``openai`` when unset)."""
+    value = _setting(_load_env_file(env_file), "ANTISPAM_BACKEND") or "openai"
+    if value not in BACKENDS:
+        raise SystemExit("ANTISPAM_BACKEND 只能是 openai / decisions")
+    return value  # pyright: ignore[reportReturnType]
+
+
+def build_decisions_from_env(
+    env_file: Path = Path(".env"), *, transport: httpx2.AsyncBaseTransport | None = None
+) -> DecisionsClassifier:
+    """The Decisions classifier as the server would build it (``DECISIONS_*`` keys)."""
+    env = _load_env_file(env_file)
+    url = _setting(env, "DECISIONS_URL")
+    if not url:
+        raise SystemExit("需要配置 DECISIONS_URL（环境变量或 .env）")
+    timeout = float(_setting(env, "ANTISPAM_TIMEOUT") or 45.0)
+    settings = DecisionsSettings(
+        url=url,
+        model=_setting(env, "DECISIONS_MODEL") or DEFAULT_DECISIONS_MODEL,
+        timeout=timeout,
+        spam_threshold=_number(env, "DECISIONS_SPAM_THRESHOLD", float, 0.5, 0.0, 1.0),
+        max_retries=_number(env, "DECISIONS_MAX_RETRIES", int, 1, 0, 3),
+        user_project=_setting(env, "DECISIONS_USER_PROJECT"),
+    )
+    return DecisionsClassifier(
+        build_decisions_client(timeout=timeout, transport=transport),
+        settings,
+        api_key=_setting(env, "DECISIONS_API_KEY"),
+        prompt=_prompt(env),
+    )
+
+
 def build_from_env(env_file: Path = Path(".env")) -> AntiSpamClassifier:
     """The classifier as the server would build it (same ``LLM_*`` / ``ANTISPAM_*`` keys)."""
     env = _load_env_file(env_file)
@@ -202,11 +295,7 @@ def build_from_env(env_file: Path = Path(".env")) -> AntiSpamClassifier:
         raise SystemExit("ANTISPAM_STRUCTURED_OUTPUT 只能是 auto / json_schema / off")
     structured: StructuredOutput = mode  # pyright: ignore[reportAssignmentType]
     temperature = _temperature(_setting(env, "LLM_TEMPERATURE"))
-    prompt = None
-    if prompt_file := _setting(env, "ANTISPAM_PROMPT_FILE"):
-        prompt = Prompt.custom(
-            Path(prompt_file).read_text(encoding="utf-8"), _setting(env, "ANTISPAM_PROMPT_VERSION")
-        )
+    prompt = _prompt(env)
     return AntiSpamClassifier(
         build_client(api_key=api_key, base_url=_setting(env, "LLM_BASE_URL"), timeout=timeout),
         ClassifierSettings(
@@ -220,21 +309,36 @@ async def _main(args: argparse.Namespace) -> int:
     samples = load_dataset(args.dataset)
     if args.limit:
         samples = samples[: args.limit]
-    classifier = build_from_env(args.env_file)
+    backend: Backend = args.backend or backend_from_env(args.env_file)
+    classifier: AntiSpamClassifier | DecisionsClassifier = (
+        build_decisions_from_env(args.env_file)
+        if backend == "decisions"
+        else build_from_env(args.env_file)
+    )
     try:
         report = await evaluate(classifier, samples, concurrency=args.concurrency)
     finally:
         await classifier.aclose()
-    print(  # noqa: T201 - CLI output
-        f"模型: {classifier.settings.model}  提示词版本: {classifier.prompt.version}  "
-        f"结构化输出: {'是' if classifier.structured else '否（0/1）'}"
-    )
+    print(_header(classifier))  # noqa: T201 - CLI output
     print(report.render())  # noqa: T201
     return 0
 
 
+def _header(classifier: AntiSpamClassifier | DecisionsClassifier) -> str:
+    head = f"模型: {classifier.settings.model}  提示词版本: {classifier.prompt.version}  "
+    if isinstance(classifier, DecisionsClassifier):
+        return head + f"后端: decisions  垃圾阈值: {classifier.settings.spam_threshold}"
+    return head + f"结构化输出: {'是' if classifier.structured else '否（0/1）'}"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="反垃圾分类器离线评测（会调用真实 LLM）")
+    parser.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        default=None,
+        help="分类后端（默认取 ANTISPAM_BACKEND，未设置时为 openai）",
+    )
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--concurrency", type=int, default=4)

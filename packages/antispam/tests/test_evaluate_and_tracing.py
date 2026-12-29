@@ -20,11 +20,20 @@ from akkiabot_antispam import evaluate as evaluate_module
 from akkiabot_antispam.evaluate import (
     EvalReport,
     Sample,
+    backend_from_env,
+    build_decisions_from_env,
     build_from_env,
     evaluate,
     load_dataset,
 )
-from akkiabot_antispam.testing import MOCK_API_KEY, FakeLlm, completion
+from akkiabot_antispam.testing import (
+    DECISIONS_URL,
+    MOCK_API_KEY,
+    FakeDecisions,
+    FakeLlm,
+    completion,
+    decision,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "eval_set.jsonl"
 
@@ -212,6 +221,13 @@ ENV_KEYS = (
     "ANTISPAM_STRUCTURED_OUTPUT",
     "ANTISPAM_PROMPT_FILE",
     "ANTISPAM_PROMPT_VERSION",
+    "ANTISPAM_BACKEND",
+    "DECISIONS_URL",
+    "DECISIONS_API_KEY",
+    "DECISIONS_MODEL",
+    "DECISIONS_SPAM_THRESHOLD",
+    "DECISIONS_MAX_RETRIES",
+    "DECISIONS_USER_PROJECT",
 )
 
 
@@ -300,3 +316,108 @@ def test_main_prints_report(
     assert "模型: fake  提示词版本: antispam-v2  结构化输出: 是" in out
     assert "样本数: 4" in out
     assert len(llm.requests) == 4
+
+
+def test_report_latency_and_fail_open_rate() -> None:
+    report = EvalReport()
+    assert report.latency(0.5) == 0.0
+    assert report.fail_open_rate == 0.0
+    report.latencies = [0.4, 0.1, 0.3, 0.2, 1.0]
+    sample = Sample(id="s", label=1, text="x")
+    report.add(sample, SpamVerdict(is_spam=False, source=VerdictSource.FAIL_OPEN, error="timeout"))
+    report.add(sample, SpamVerdict(is_spam=True))
+    assert report.latency(0.5) == 0.3
+    assert report.latency(0.9) == 1.0
+    assert report.fail_open_rate == 0.5
+    rendered = report.render()
+    assert "fail-open 率: 50.0%" in rendered
+    assert "单次 p50: 0.30s  p90: 1.00s" in rendered
+
+
+@pytest.mark.usefixtures("clean_env")
+async def test_build_decisions_from_env_file(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    # mock: 人工构造的不可用测试值，不是凭据。
+    mock_key_line = "DECISIONS_API_KEY=fake-api-key-for-tests"
+    env.write_text(
+        "\n".join(
+            [
+                "ANTISPAM_BACKEND=decisions",
+                f"DECISIONS_URL={DECISIONS_URL}",
+                mock_key_line,
+                "DECISIONS_SPAM_THRESHOLD=0.7",
+                "DECISIONS_MAX_RETRIES=2",
+                "DECISIONS_USER_PROJECT=quota-project",
+                "ANTISPAM_TIMEOUT=9",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert backend_from_env(env) == "decisions"
+    fake = FakeDecisions()
+    classifier = build_decisions_from_env(env, transport=fake.transport())
+    assert classifier.settings.url == DECISIONS_URL
+    assert classifier.settings.model == "gemini-decision-2"
+    assert classifier.settings.spam_threshold == 0.7
+    assert classifier.settings.max_retries == 2
+    assert classifier.settings.timeout == 9
+    await classifier.classify("hi")
+    assert fake.headers[-1]["authorization"] == f"Bearer {MOCK_API_KEY}"
+    assert fake.headers[-1]["x-goog-user-project"] == "quota-project"
+    await classifier.aclose()
+
+
+@pytest.mark.usefixtures("clean_env")
+def test_backend_defaults_to_openai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert backend_from_env(tmp_path / "missing.env") == "openai"
+    monkeypatch.setenv("ANTISPAM_BACKEND", "gemini")
+    with pytest.raises(SystemExit, match="ANTISPAM_BACKEND"):
+        backend_from_env(tmp_path / "missing.env")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("DECISIONS_SPAM_THRESHOLD", "1.5"),
+        ("DECISIONS_SPAM_THRESHOLD", "high"),
+        ("DECISIONS_MAX_RETRIES", "9"),
+    ],
+)
+@pytest.mark.usefixtures("clean_env")
+def test_build_decisions_from_env_rejects_bad_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    monkeypatch.setenv("DECISIONS_URL", DECISIONS_URL)
+    monkeypatch.setenv(key, value)
+    with pytest.raises(SystemExit, match=key):
+        build_decisions_from_env(tmp_path / "missing.env")
+
+
+@pytest.mark.usefixtures("clean_env")
+def test_build_decisions_from_env_requires_url(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="DECISIONS_URL"):
+        build_decisions_from_env(tmp_path / "missing.env")
+
+
+@pytest.mark.usefixtures("clean_env")
+def test_main_runs_the_decisions_backend(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = FakeDecisions(default=decision())
+    monkeypatch.setenv("DECISIONS_URL", DECISIONS_URL)
+    real = build_decisions_from_env
+    monkeypatch.setattr(
+        evaluate_module,
+        "build_decisions_from_env",
+        lambda path: real(path, transport=fake.transport()),
+    )
+    monkeypatch.setattr(
+        evaluate_module, "build_from_env", lambda _path: pytest.fail("openai backend built")
+    )
+    argv = ["--dataset", str(FIXTURE), "--limit", "4", "--backend", "decisions"]
+    assert evaluate_module.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "模型: gemini-decision-2  提示词版本: antispam-v2  后端: decisions  垃圾阈值: 0.5" in out
+    assert "样本数: 4" in out
+    assert "fail-open 率: 0.0%" in out
+    assert len(fake.requests) == 4

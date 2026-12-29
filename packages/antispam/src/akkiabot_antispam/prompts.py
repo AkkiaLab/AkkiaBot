@@ -1,7 +1,8 @@
 """Prompts of the spam classifier.
 
 The base prompt holds the role, task and few-shot examples. Each answer mode appends its own output instruction, so an
-override only has to replace the base prompt and keeps working in both modes.
+override only has to replace the base prompt and keeps working in every mode (JSON, 0/1 and the Decisions API
+``choice`` question).
 """
 
 from __future__ import annotations
@@ -42,6 +43,21 @@ TEXT_INSTRUCTION = """输入输出格式：
 输入： 一个文本信息
 输出： 一个数字1或0用于代表识别结果，1代表信息属于上述类型，0代表不是。注意只输出一个数字，不包含文字提示。"""
 
+DECISION_QUESTION_ID = "spam_category"
+"""Key of the single ``choice`` question sent to the Decisions API."""
+
+DECISION_INSTRUCTION = """回答方式：
+根据上面的规则判断用户提供的信息属于哪一类，只选一个最符合的类别；不是广告、赌博、诈骗或其他垃圾信息时选 none。"""
+
+DECISION_CRITERIA: dict[str, str] = {
+    "ad": "广告引流：推广商品、服务、群组或联系方式，引导私聊、加群、看主页",
+    "gambling": "赌博：博彩、下注、棋牌、彩票等推广",
+    "fraud": "诈骗：刷单返利、虚假兼职、投资理财骗局、冒充身份骗取钱财",
+    "other": "其他垃圾信息：不属于以上三类，但同样是批量发送的垃圾或引流内容",
+    "none": "不是垃圾信息：正常聊天、提问、回复他人等",
+}
+"""Options of the ``choice`` question; the keys are the :data:`SpamCategory` values."""
+
 VERDICT_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -74,6 +90,21 @@ class Prompt:
     def system(self, *, structured: bool) -> str:
         instruction = STRUCTURED_INSTRUCTION if structured else TEXT_INSTRUCTION
         return f"{self.base}\n\n{instruction}"
+
+    def decision_questions(self) -> dict[str, Any]:
+        """The ``questions`` of a Decisions API request.
+
+        The Decisions API has no system instructions: the base prompt (role,
+        task, examples) becomes the instructions of one ``choice`` question,
+        while the user turn (:func:`user_message`) is the shared input.
+        """
+        return {
+            DECISION_QUESTION_ID: {
+                "type": "choice",
+                "instructions": f"{self.base}\n\n{DECISION_INSTRUCTION}",
+                "criteria": dict(DECISION_CRITERIA),
+            }
+        }
 
 
 def user_message(text: str, context: SpamContext | None = None) -> str:
