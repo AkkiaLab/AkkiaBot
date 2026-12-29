@@ -168,6 +168,26 @@ def test_alert_rules_cover_required_conditions() -> None:
     assert rules["akkiabot-readyz-failing"]["noDataState"] == "Alerting"
 
 
+def test_llm_alert_sync_preserves_windows_and_recovery_delay() -> None:
+    payload = rule_group_payload(load_rule_group(), "prometheus", "loki")
+    assert payload["interval"] == 60
+    rules = {r["uid"]: r for r in payload["rules"]}
+    rule = rules["akkiabot-llm-errors"]
+    assert rule["for"] == "5m"
+    assert rule["keep_firing_for"] == "1h"
+    assert "keep_firing_for" not in rules["akkiabot-polling-stalled"]
+    models = {q["refId"]: q["model"] for q in rule["data"]}
+    expr = models["A"]["expr"]
+    for window in ("2h", "12h"):
+        errors = f"sum by (env) (increase(akkiabot_antispam_llm_errors_total[{window}]))"
+        calls = f"sum by (env) (increase(akkiabot_antispam_llm_duration_seconds_count[{window}]))"
+        assert f"{errors} >= bool 1.5" in expr
+        assert f"{errors} / clamp_min({calls}, 1) >= bool 0.5" in expr
+    assert "sum by (env) (increase(akkiabot_antispam_llm_errors_total[15m])) >= bool 2.5" in expr
+    assert models["B"]["reducer"] == "last"
+    assert models["C"]["conditions"][0]["evaluator"] == {"type": "gt", "params": [0]}
+
+
 def test_polling_stalled_threshold_matches_docs_and_dashboard() -> None:
     """docs/observability.md §5.2: 120s + for 1m, fires 3-4 minutes after the last poll."""
     rule = next(r for r in load_rule_group()["rules"] if r["uid"] == "akkiabot-polling-stalled")
