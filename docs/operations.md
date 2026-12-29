@@ -104,8 +104,9 @@ flowchart LR
 | `TELEGRAM_START_PAYLOAD_TTL` | `600` | 一次性 `/start` 深链 payload 的有效秒数。 |
 | `DB_ECHO` | `false` | 打印 SQL，仅用于排障，生产保持关闭。 |
 | `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL` | 空 | OpenAI 兼容接口，反垃圾使用。 |
+| `LLM_TEMPERATURE` | `0` | 每次请求携带的采样温度（0–2），留空即默认值。设为 `none`（或 `omit`）时请求不带 `temperature`，用于只接受默认温度、传入其他值会返回 HTTP 400 的模型。 |
 | `ANTISPAM_TIMEOUT` | `45` | 单条消息判定的总耗时上限（秒）；超时则放行该消息。 |
-| `ANTISPAM_STRUCTURED_OUTPUT` | `auto` | `auto`：使用 JSON 结构化输出，接口不支持时退回 0/1 回答；`json_schema`：只用结构化输出，不退回；`off`：只用 0/1 回答。 |
+| `ANTISPAM_STRUCTURED_OUTPUT` | `auto` | `auto`：使用 JSON 结构化输出，接口拒绝 `response_format` 时退回 0/1 回答（错误指向 `temperature` 等其他参数时不退回，该消息放行）；`json_schema`：只用结构化输出，不退回；`off`：只用 0/1 回答。 |
 | `ANTISPAM_PROMPT_FILE` | 空 | 替换内置基础提示词的 UTF-8 文件（输出格式说明会自动追加）。这是容器内路径，使用时需要在 compose 中把文件挂载进 app 容器。 |
 | `ANTISPAM_PROMPT_VERSION` | 空 | `ANTISPAM_PROMPT_FILE` 的版本标签，默认为 `custom-<哈希>`。 |
 | `ANTISPAM_EXEMPT_MESSAGE_COUNT` | `3` | 已记录消息数超过该值的成员不再检测。 |

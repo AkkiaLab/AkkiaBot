@@ -22,7 +22,7 @@ from akkiabot_antispam import (
 )
 from akkiabot_antispam.classifier import REDACTED, parse_text_answer
 from akkiabot_antispam.prompts import DEFAULT_PROMPT_VERSION, user_message
-from akkiabot_antispam.testing import MOCK_API_KEY, FakeLlm, completion, error
+from akkiabot_antispam.testing import MOCK_API_KEY, FakeLlm, completion, error, verdict_json
 
 
 def bad_request() -> httpx2.Response:
@@ -70,10 +70,16 @@ def make(
     mode: str = "auto",
     tracer: FakeTracer | None = None,
     prompt: Prompt | None = None,
+    temperature: float | None = 0.0,
 ) -> AntiSpamClassifier:
     return AntiSpamClassifier(
         llm.client(),
-        ClassifierSettings(model="test-model", timeout=5, structured_output=mode),  # pyright: ignore[reportArgumentType]
+        ClassifierSettings(
+            model="test-model",
+            timeout=5,
+            structured_output=mode,  # pyright: ignore[reportArgumentType]
+            temperature=temperature,
+        ),
         prompt=prompt,
         tracer=tracer,
     )
@@ -81,6 +87,28 @@ def make(
 
 def sent(llm: FakeLlm, index: int = -1) -> dict[str, Any]:
     return llm.requests[index]
+
+
+# ------------------------------------------------------------------ temperature
+
+
+async def test_temperature_is_sent_by_default(llm: FakeLlm) -> None:
+    await make(llm).classify("你好")
+    assert sent(llm)["temperature"] == 0
+
+
+async def test_temperature_value_is_passed_through(llm: FakeLlm) -> None:
+    await make(llm, temperature=0.7).classify("你好")
+    assert sent(llm)["temperature"] == 0.7
+
+
+@pytest.mark.parametrize("mode", ["auto", "off"])
+async def test_temperature_none_is_left_out(llm: FakeLlm, mode: str) -> None:
+    if mode == "auto":  # the 0/1 retry after a rejection leaves it out too
+        llm.queue(bad_request(), completion("0"))
+    await make(llm, mode=mode, temperature=None).classify("你好")
+    assert len(llm.requests) == (2 if mode == "auto" else 1)
+    assert all("temperature" not in request for request in llm.requests)
 
 
 # ------------------------------------------------------------ structured output
@@ -193,6 +221,50 @@ async def test_auto_falls_back_to_digits_and_remembers(llm: FakeLlm) -> None:
         "text",
     ]
     assert tracer.generations[0].end == {"error": "BadRequestError status_code=400: bad request"}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        # The upstream names the parameter: decided by ``error.param``.
+        error(400, "Unsupported value.", code="unsupported_value", param="temperature"),
+        # No ``param``: the message names another parameter we send.
+        error(400, "'temperature' does not support 0 with this model.", code="unsupported_value"),
+    ],
+)
+async def test_auto_keeps_structured_on_unrelated_bad_request(
+    llm: FakeLlm, response: httpx2.Response
+) -> None:
+    llm.queue(response, verdict_json(True))
+    classifier = make(llm)
+
+    first = await classifier.classify("看我主页日入2W")
+    assert (first.source, first.error) == (VerdictSource.FAIL_OPEN, "api_error")
+    assert len(llm.requests) == 1  # no 0/1 retry
+    assert classifier.structured
+
+    second = await classifier.classify("看我主页日入2W")
+    assert second.source is VerdictSource.STRUCTURED
+    assert "response_format" in sent(llm)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        error(400, "Invalid parameter.", param="response_format"),
+        error(400, "Invalid schema.", param="response_format.json_schema"),
+        error(400, "json_schema is not supported with temperature 0"),
+        error(400, "invalid request"),  # bare gateway error: still treated as a rejection
+    ],
+)
+async def test_auto_falls_back_on_response_format_rejection(
+    llm: FakeLlm, response: httpx2.Response
+) -> None:
+    llm.queue(response, completion("1"))
+    classifier = make(llm)
+    verdict = await classifier.classify("看我主页日入2W")
+    assert verdict.source is VerdictSource.TEXT
+    assert not classifier.structured
 
 
 async def test_json_schema_mode_does_not_fall_back(llm: FakeLlm) -> None:

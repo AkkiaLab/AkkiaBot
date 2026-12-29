@@ -4,7 +4,9 @@ Answer modes (``structured_output``):
 
 * ``auto`` (default): ask for JSON via ``response_format=json_schema``. If the
   endpoint rejects that parameter (HTTP 400/422), switch this classifier to the
-  plain ``0``/``1`` prompt for good and retry the same message once.
+  plain ``0``/``1`` prompt for good and retry the same message once. A 400/422
+  that names another request parameter (such as ``temperature``) is not such a
+  rejection: it fails open and structured output stays on.
 * ``json_schema``: structured output only, no fallback.
 * ``off``: always the plain ``0``/``1`` prompt.
 
@@ -94,7 +96,9 @@ class ClassifierSettings(BaseModel):
     timeout: float = Field(default=45.0, gt=0)
     """Overall budget of one :meth:`AntiSpamClassifier.classify` call, fallback included."""
     structured_output: StructuredOutput = "auto"
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    temperature: float | None = Field(default=0.0, ge=0.0, le=2.0)
+    """Sent with every request; ``None`` leaves the parameter out, for models
+    that only accept their default temperature."""
     max_input_chars: int = Field(default=4000, gt=0)
     """Longer texts are truncated before being sent."""
 
@@ -111,6 +115,26 @@ class AnswerParseError(ValueError):
 
 class _StructuredUnsupportedError(Exception):
     """The endpoint rejected ``response_format``."""
+
+
+# Request parameters besides ``response_format`` that a 400/422 may be about.
+_OTHER_PARAMS = ("temperature",)
+
+
+def _rejects_response_format(exc: openai.APIStatusError) -> bool:
+    """Whether a 400/422 is the endpoint refusing ``response_format``.
+
+    The upstream ``error.param`` decides when present. Without it the error
+    text is searched (in memory only, never logged): an error naming another
+    parameter we send is not about structured output; anything else is still
+    treated as a rejection, as gateways often answer with a bare 400.
+    """
+    if exc.param:
+        return exc.param.split(".", 1)[0].lower() == "response_format"
+    text = exc.message.lower()
+    if "response_format" in text or "json_schema" in text:
+        return True
+    return not any(param in text for param in _OTHER_PARAMS)
 
 
 def parse_text_answer(content: str) -> bool:
@@ -306,14 +330,20 @@ class AntiSpamClassifier:
             completion = await self._client.chat.completions.create(
                 model=self.settings.model,
                 messages=messages,
-                temperature=self.settings.temperature,
+                temperature=omit
+                if self.settings.temperature is None
+                else self.settings.temperature,
                 response_format=response_format,
             )
             answer = completion.choices[0].message.content or ""
             verdict = self._verdict(answer, structured=structured)
         except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
             generation.end(error=_describe(self._error_fields(exc)))
-            if structured and self.settings.structured_output == "auto":
+            if (
+                structured
+                and self.settings.structured_output == "auto"
+                and _rejects_response_format(exc)
+            ):
                 raise _StructuredUnsupportedError from exc
             raise
         except openai.APIError as exc:
